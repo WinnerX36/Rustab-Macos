@@ -371,6 +371,12 @@ fn session_command(config: &Config, set: Set, key: u16, modifiers: Modifiers) ->
         });
     }
     let commits = config.actions || set.release == Release::Stay;
+    // An extra modifier makes it another shortcut: Control-Command-Q must not quit an app.
+    let actions = config.actions
+        && set.shortcut.hold.contains(Modifiers {
+            shift: false,
+            ..modifiers
+        });
     Some(match i64::from(key) {
         KEY_ESCAPE => Command::Cancel,
         KEY_RETURN | KEY_SPACE if commits => Command::Commit,
@@ -382,11 +388,11 @@ fn session_command(config: &Config, set: Set, key: u16, modifiers: Modifiers) ->
         124 if config.arrows => Command::Right,
         125 if config.arrows => Command::Down,
         126 if config.arrows => Command::Up,
-        13 if config.actions => Command::Close,
-        46 if config.actions => Command::Minimize,
-        3 if config.actions => Command::FullScreen,
-        12 if config.actions => Command::Quit,
-        4 if config.actions => Command::Hide,
+        13 if actions => Command::Close,
+        46 if actions => Command::Minimize,
+        3 if actions => Command::FullScreen,
+        12 if actions => Command::Quit,
+        4 if actions => Command::Hide,
         _ => return None,
     })
 }
@@ -514,6 +520,25 @@ mod tests {
             shortcut: Shortcut { hold, key },
             release,
         })
+    }
+
+    #[test]
+    fn actions_need_only_the_held_modifiers() {
+        let config = Config {
+            actions: true,
+            ..Config::DEFAULT
+        };
+        let set = config.sets[0].unwrap();
+        let control = Modifiers {
+            control: true,
+            ..CMD
+        };
+        assert_eq!(session_command(&config, set, 12, CMD), Some(Command::Quit));
+        assert_eq!(
+            session_command(&config, set, 12, SHIFT_CMD),
+            Some(Command::Quit)
+        );
+        assert_eq!(session_command(&config, set, 12, control), None);
     }
 
     #[test]

@@ -530,7 +530,8 @@ pub enum Done {
     Failed,
     Gone,
     Minimized(bool),
-    OtherSpace(bool),
+    /// Full screen changed, so any window may have changed Space.
+    Spaces,
 }
 
 struct Element {
@@ -615,25 +616,30 @@ fn perform(element: &Element, id: u32, action: Action) -> Option<Done> {
             } else {
                 // The Space transition is animated.
                 thread::sleep(Duration::from_millis(1500));
-                // SAFETY: returns this process's window server connection.
-                let connection = unsafe { SLSMainConnectionID() };
-                Some(Done::OtherSpace(hidden_space(connection, id)))
+                Some(Done::Spaces)
             }
         }
     }
 }
 
-/// Only an answer without the window counts; no answer keeps it.
+/// Whether the window is on a Space that is not showing.
+pub fn on_other_space(id: u32) -> bool {
+    // SAFETY: returns this process's window server connection.
+    hidden_space(unsafe { SLSMainConnectionID() }, id)
+}
+
+/// Only a full answer without the window counts. AXWindows omits windows on other Spaces.
 fn window_gone(app: &AXUIElement, id: u32) -> bool {
-    copy_attribute(app, &CFString::from_static_str("AXWindows"))
-        .and_then(array)
-        .is_some_and(|windows| {
-            !windows.iter().any(|element| {
-                element
-                    .downcast::<AXUIElement>()
-                    .is_ok_and(|element| window_id(&element) == Some(id))
+    !on_other_space(id)
+        && copy_attribute(app, &CFString::from_static_str("AXWindows"))
+            .and_then(array)
+            .is_some_and(|windows| {
+                !windows.iter().any(|element| {
+                    element
+                        .downcast::<AXUIElement>()
+                        .is_ok_and(|element| window_id(&element).is_none_or(|found| found == id))
+                })
             })
-        })
 }
 
 /// Whether a window of `pid` on screen is on a full-screen Space. No AX, so it cannot stall.

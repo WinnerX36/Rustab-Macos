@@ -64,6 +64,8 @@ struct Switcher {
     click: bool,
     /// (window ID, pid) under the last mouse-down.
     pressed: Option<(u32, i32)>,
+    /// The selected entry was just minimized, hidden or told to quit: releasing must not bring it back.
+    dismissed: bool,
     /// Watch for clicks outside the panel.
     monitors: Vec<Retained<AnyObject>>,
 }
@@ -143,6 +145,7 @@ define_class!(
                 if let Some(app) = app {
                     let pid = app.processIdentifier();
                     remove(|window| window.pid == pid);
+                    refresh_blocked();
                 }
             });
         }
@@ -643,6 +646,7 @@ fn close() -> Option<Switcher> {
 
 fn commit() {
     if let Some(switcher) = close()
+        && !switcher.dismissed
         && let Some(window) = switcher
             .selected
             .and_then(|selected| switcher.windows.get(selected))
@@ -658,6 +662,7 @@ fn select(target: impl FnOnce(usize, usize) -> usize) {
     with_switcher(|switcher| {
         let len = switcher.windows.len();
         switcher.selected = switcher.selected.map(|at| target(len, at));
+        switcher.dismissed = false;
         panel::update(switcher.selected);
     });
 }
@@ -693,6 +698,7 @@ pub(crate) fn mouse_moved(point: NSPoint) {
             && switcher.selected != Some(at)
         {
             switcher.selected = Some(at);
+            switcher.dismissed = false;
             panel::update(switcher.selected);
         }
     });
@@ -707,7 +713,14 @@ fn entry_at(switcher: &Switcher, point: NSPoint) -> Option<(usize, (u32, i32))> 
 
 pub(crate) fn mouse_down(point: NSPoint) {
     with_switcher(|switcher| {
-        switcher.pressed = entry_at(switcher, point).map(|(_, entry)| entry);
+        let found = entry_at(switcher, point);
+        switcher.pressed = found.map(|(_, entry)| entry);
+        // Selected already here, so releasing the modifiers before the button goes to this entry.
+        if let Some((at, _)) = found.filter(|_| switcher.click) {
+            switcher.selected = Some(at);
+            switcher.dismissed = false;
+            panel::update(switcher.selected);
+        }
     });
 }
 
@@ -745,8 +758,9 @@ fn act(action: windows::Action) {
             DispatchQueue::main().exec_async(move || autoreleasepool(|_| acted(session, id, done)));
         };
         if window.pid as u32 == std::process::id() || !windows::act(window, action, done) {
-            unavailable();
+            return unavailable();
         }
+        switcher.dismissed = matches!(action, windows::Action::Minimize) && !window.minimized;
     });
 }
 
@@ -755,10 +769,16 @@ fn acted(session: u32, id: u32, done: windows::Done) {
         return;
     }
     match done {
-        windows::Done::Failed => unavailable(),
+        windows::Done::Failed => {
+            with_switcher(|switcher| switcher.dismissed = false);
+            unavailable();
+        }
         windows::Done::Gone => remove(|window| window.id == id),
         windows::Done::Minimized(on) => change(|w| w.id == id, |w| w.minimized = on),
-        windows::Done::OtherSpace(on) => change(|w| w.id == id, |w| w.other_space = on),
+        windows::Done::Spaces => change(
+            |w| w.id != 0 && !w.minimized && !w.hidden,
+            |w| w.other_space = windows::on_other_space(w.id),
+        ),
     }
 }
 
@@ -779,6 +799,9 @@ fn remove(gone: impl Fn(&windows::Info) -> bool) {
         let keep: Vec<bool> = switcher.windows.iter().map(|w| !gone(&w.info)).collect();
         if keep.iter().all(|&keep| keep) {
             return false;
+        }
+        if switcher.selected.is_some_and(|at| !keep[at]) {
+            switcher.dismissed = false;
         }
         switcher.selected = listing::selection_after_removal(&keep, switcher.selected);
         let mut keep = keep.into_iter();
@@ -814,8 +837,9 @@ fn quit() {
         !finder && app.terminate()
     });
     if !quit {
-        unavailable();
+        return unavailable();
     }
+    with_switcher(|switcher| switcher.dismissed = true);
 }
 
 fn toggle_hidden() {
@@ -832,6 +856,7 @@ fn toggle_hidden() {
     }
     let pid = app.processIdentifier();
     change(|w| w.pid == pid, |w| w.hidden = !hidden);
+    with_switcher(|switcher| switcher.dismissed = !hidden);
 }
 
 fn open(set: usize, forward: bool, session: u32) {
@@ -894,6 +919,7 @@ fn open(set: usize, forward: bool, session: u32) {
         hover,
         click,
         pressed: None,
+        dismissed: false,
         monitors: watch_outside_clicks(),
     }));
 }

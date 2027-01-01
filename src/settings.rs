@@ -6,13 +6,16 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSBackingStoreType, NSBorderType, NSButton, NSColor,
-    NSControlStateValueOff, NSControlStateValueOn, NSFont, NSModalResponseOK, NSOpenPanel,
-    NSOpenSavePanelDelegate, NSPanel, NSPopUpButton, NSScrollView, NSTabView, NSTabViewItem,
-    NSTextAlignment, NSTextField, NSTextView, NSView, NSWindowCollectionBehavior,
-    NSWindowStyleMask,
+    NSAccessibility, NSAccessibilityAnnouncementKey,
+    NSAccessibilityAnnouncementRequestedNotification, NSAccessibilityPostNotificationWithUserInfo,
+    NSApplication, NSBackingStoreType, NSBorderType, NSButton, NSColor, NSControlStateValueOff,
+    NSControlStateValueOn, NSFont, NSModalResponseOK, NSOpenPanel, NSOpenSavePanelDelegate,
+    NSPanel, NSPopUpButton, NSScrollView, NSTabView, NSTabViewItem, NSTextAlignment, NSTextField,
+    NSTextView, NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_foundation::{NSArray, NSBundle, NSNumber, NSRect, NSString, NSURL, NSUserDefaults};
+use objc2_foundation::{
+    NSArray, NSBundle, NSDictionary, NSNumber, NSRect, NSString, NSURL, NSUserDefaults,
+};
 
 use crate::MenuTarget;
 use crate::hotkey::{Config, Release, Set};
@@ -385,7 +388,24 @@ fn refresh_controls() {
 
 fn say(text: &str) {
     with_controls(|controls| {
-        controls.message.setStringValue(&NSString::from_str(text));
+        let text = NSString::from_str(text);
+        controls.message.setStringValue(&text);
+        if text.is_empty() {
+            return;
+        }
+        // VoiceOver does not read a label that changes by itself.
+        // SAFETY: the key takes a string and the window is a valid accessibility element.
+        unsafe {
+            let info = NSDictionary::<NSString, AnyObject>::from_slices(
+                &[NSAccessibilityAnnouncementKey],
+                &[&text],
+            );
+            NSAccessibilityPostNotificationWithUserInfo(
+                &controls.window,
+                NSAccessibilityAnnouncementRequestedNotification,
+                Some(&info),
+            );
+        }
     });
 }
 
@@ -967,6 +987,8 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         tabs.tabViewItemAtIndex(index)
             .setInitialFirstResponder(popups.get(first).map(|popup| -> &NSView { popup }));
     }
+    tabs.tabViewItemAtIndex(2)
+        .setInitialFirstResponder(set_popups.first().map(|popup| -> &NSView { popup }));
     if let Some(first) = popups.first() {
         window.setInitialFirstResponder(Some(first));
     }
