@@ -838,15 +838,14 @@ fn acted(session: u32, id: u32, done: windows::Done) {
             change(|w| w.id == id, |w| w.minimized = on);
         }
         windows::Done::Spaces => {
-            let spaces = Options::load().wants_spaces();
+            if Options::load().wants_spaces() {
+                with_switcher(|switcher| {
+                    windows::refresh_spaces(switcher.windows.iter_mut().map(|w| &mut w.info));
+                });
+            }
             change(
                 |w| w.id != 0 && !w.minimized && !w.hidden,
-                |w| {
-                    w.other_space = windows::on_other_space(w.id);
-                    if spaces {
-                        windows::refresh_spaces(w);
-                    }
-                },
+                |w| w.other_space = windows::on_other_space(w.id),
             );
         }
     }
@@ -935,6 +934,8 @@ fn toggle_hidden() {
 fn open(set: usize, forward: bool, session: u32) {
     let started = Instant::now();
     close();
+    // A panel still fading from the last session goes now, not after the windows are listed.
+    panel::hide();
 
     let rules = settings::rules_for(set);
     let options = Options::load();
@@ -982,8 +983,6 @@ fn open(set: usize, forward: bool, session: u32) {
             window.info.hidden_mark = windows::is_hidden(window.pid);
         }
     }
-    // A panel still fading from the last session goes now, also when nothing is listed.
-    panel::hide();
     // Nothing to show: the tap must not go on swallowing keys.
     let Some(screen) = screen.filter(|_| !list.is_empty()) else {
         return hotkey::end_session(session);

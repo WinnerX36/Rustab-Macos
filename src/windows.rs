@@ -340,13 +340,13 @@ fn place_on_spaces(info: &mut Info, ids: &[i64], spaces: &Managed) {
     info.space_mark = space_mark(ids, &spaces.displays);
 }
 
-/// Reads the Space data of one window again, after full screen moved it.
-pub fn refresh_spaces(info: &mut Info) {
+/// Reads the Space data again after full screen: a Space that comes or goes renumbers the rest.
+pub fn refresh_spaces<'a>(list: impl Iterator<Item = &'a mut Info>) {
     // SAFETY: returns this process's window server connection.
     let connection = unsafe { SLSMainConnectionID() };
-    if info.id != 0 {
-        let ids = spaces_of(connection, info.id);
-        place_on_spaces(info, &ids, &managed_spaces(connection));
+    let spaces = managed_spaces(connection);
+    for info in list.filter(|info| info.id != 0) {
+        place_on_spaces(info, &spaces_of(connection, info.id), &spaces);
     }
 }
 

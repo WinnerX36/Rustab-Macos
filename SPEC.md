@@ -76,9 +76,10 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
   - `appBadges` (bool, default true): the Dock's badge (`AXStatusLabel` of the `AXApplicationDockItem` with the
     app's bundle path) on the app icon. Read off the main thread after the panel shows, dropped if the session
     changed, never logged. Over 3 characters: "99+" for a number, else the first 3.
-  - `tileButtons` (bool, default true): off means no hover buttons.
-  - `showOn`: `active` (the screen under the pointer, else the main one), `pointer` (the same), `menubar` (the
-    first of NSScreen.screens). `screens: current` uses the same screen.
+  - `tileButtons` (bool, default true): off means no hover buttons. While they show, the tile's badge (and in
+    Titles its status icons) is hidden.
+  - `showOn`: `pointer` (the screen under the pointer, else the active one), `active` (the screen with the
+    keyboard focus), `menubar` (the first of NSScreen.screens). `screens: current` uses the same screen.
   - `delay`: `0`, `100`, `200`, `300`, `500` ms before the panel shows. The session, selection and keys work at
     once; a release before then switches and the panel never shows. Outside clicks are watched only once it shows.
   - `fadeOut` (bool, default false): the panel fades over 150 ms on close, ignoring the mouse. Focus does not

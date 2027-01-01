@@ -115,9 +115,9 @@ choice!(Size, Medium,
     Large = "large", "ใหญ่";
     Auto = "auto", "อัตโนมัติ";
 );
-choice!(ShowOn, Active,
-    Active = "active", "จอที่ใช้อยู่";
+choice!(ShowOn, Pointer,
     Pointer = "pointer", "จอที่มีเมาส์";
+    Active = "active", "จอที่ใช้อยู่";
     MenuBar = "menubar", "จอที่มีแถบเมนู";
 );
 choice!(Delay, Zero,
@@ -605,6 +605,8 @@ struct Item {
 struct Tile {
     view: Retained<NSView>,
     picture: Retained<NSImageView>,
+    /// Icons and badge that the hover buttons would only partly cover.
+    covered: Vec<Retained<NSView>>,
 }
 
 struct Ui {
@@ -749,12 +751,18 @@ fn show_buttons(ui: &mut Ui, point: Option<NSPoint>) {
     if offset == ui.buttons.as_ref().map(|buttons| buttons.0) {
         return;
     }
-    if let Some((_, view)) = ui.buttons.take() {
+    if let Some((old, view)) = ui.buttons.take() {
         view.removeFromSuperview();
+        for view in &ui.tiles[old].covered {
+            view.setHidden(false);
+        }
     }
     let Some(offset) = offset else {
         return;
     };
+    for view in &ui.tiles[offset].covered {
+        view.setHidden(true);
+    }
     let mtm = MainThreadMarker::new().expect("main thread");
     let tile = &ui.tiles[offset].view;
     let size = tile.frame().size;
@@ -964,7 +972,10 @@ pub(crate) fn hide() {
     with_ui(|ui| {
         ui.panel.orderOut(None);
         ui.panel.setAlphaValue(1.0);
-        ui.panel.setIgnoresMouseEvents(false);
+        // Only after a fade: setting it at all can end click-through at the clear corners.
+        if ui.panel.ignoresMouseEvents() {
+            ui.panel.setIgnoresMouseEvents(false);
+        }
         ui.buttons = None;
         for tile in ui.tiles.drain(..) {
             tile.view.removeFromSuperview();
@@ -1110,11 +1121,14 @@ fn apply_theme(
     dark
 }
 
-/// The screen the switcher opens on. `Active` and `Pointer` are the one under the pointer, else
-/// the main screen.
+/// The screen the switcher opens on. Without a screen under the pointer, the active one.
 pub(crate) fn target_screen(mtm: MainThreadMarker, show_on: ShowOn) -> Option<Retained<NSScreen>> {
     if show_on == ShowOn::MenuBar {
         return NSScreen::screens(mtm).firstObject();
+    }
+    // `mainScreen` is the one with the keyboard focus, whichever app has it.
+    if show_on == ShowOn::Active {
+        return NSScreen::mainScreen(mtm);
     }
     let point = NSEvent::mouseLocation();
     NSScreen::screens(mtm)
@@ -1341,6 +1355,7 @@ fn create_tile(mtm: MainThreadMarker, ui: &Ui, item: &Item, frame: NSRect) -> Ti
     }
     view.addSubview(&picture);
 
+    let mut covered = Vec::new();
     // Added last, so they stay above an App Icons picture.
     let mut spoken = format!("{}{}", item.title, item.state);
     for (icon, offset) in item.icons.iter().zip(offsets) {
@@ -1361,6 +1376,9 @@ fn create_tile(mtm: MainThreadMarker, ui: &Ui, item: &Item, frame: NSRect) -> Ti
             symbol.as_deref(),
         );
         view.addSubview(&badge);
+        if style == Style::Titles {
+            covered.push(badge.into_super().into_super());
+        }
         // Not what `state` already says.
         if !item.state.ends_with(&description) {
             spoken = format!("{spoken}, {description}");
@@ -1378,20 +1396,26 @@ fn create_tile(mtm: MainThreadMarker, ui: &Ui, item: &Item, frame: NSRect) -> Ti
             (0.5, padding + m.icon + 4.0, header_y + m.icon + 5.0)
         };
         let font = (m.badge * font).round();
-        view.addSubview(&dock_badge(
+        let badge = dock_badge(
             mtm,
             text,
             font,
             right.min(frame.size.width),
             top.min(frame.size.height),
-        ));
+        );
+        view.addSubview(&badge);
+        covered.push(badge);
         spoken = format!("{spoken}, badge {text}");
     }
 
     view.setAccessibilityElement(true);
     view.setAccessibilityLabel(Some(&NSString::from_str(&spoken)));
 
-    Tile { view, picture }
+    Tile {
+        view,
+        picture,
+        covered,
+    }
 }
 
 /// A red pill with white text whose top right corner is at (`right`, `top`).
