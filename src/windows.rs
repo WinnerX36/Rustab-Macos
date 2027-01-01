@@ -40,6 +40,15 @@ unsafe extern "C" {
     fn SLSCopySpacesForWindows(cid: i32, mask: i32, window_ids: &CFArray) -> *mut CFArray;
     // `CFArrayRef (int cid)`, as yabai (MIT) declares it; recalled, then confirmed by running it.
     fn SLSCopyManagedDisplaySpaces(cid: i32) -> *mut CFArray;
+    // As yabai (MIT) declares it; confirmed by running it.
+    fn SLSCopyWindowsWithOptionsAndTags(
+        cid: i32,
+        owner: u32,
+        spaces: &CFArray,
+        options: u32,
+        set_tags: *mut u64,
+        clear_tags: *mut u64,
+    ) -> *mut CFArray;
     // Needs Screen Recording. Found by running it, like the option value below.
     fn SLSHWCaptureWindowList(
         cid: i32,
@@ -64,6 +73,8 @@ unsafe extern "C" {
 const SPACES_NOT_SHOWING: i32 = 6;
 /// Space mask for every Space a window is on.
 const ALL_SPACES: i32 = 7;
+/// Leaves out closed windows an app keeps, and minimized and hidden ones.
+const OPEN_WINDOWS: u32 = 2;
 const FULL_SCREEN_SPACE: i64 = 4;
 const USER_GENERATED: u32 = 0x200;
 /// One pixel per point, and the whole window even when it is covered.
@@ -212,6 +223,9 @@ pub fn list(needs: Needs) -> Vec<Window> {
     let showing: HashSet<u32> = on_screen.iter().map(|window| window.id).collect();
     // SAFETY: returns this process's window server connection.
     let connection = unsafe { SLSMainConnectionID() };
+    let open = open_windows(connection);
+    // A closed window keeps its Space. Without an answer, or for a hidden app, it may be open.
+    let maybe_open = |id, pid| open.as_ref().is_none_or(|ids| ids.contains(&id)) || is_hidden(pid);
     let mut sequence: Vec<(u32, i32)> = on_screen.iter().map(|w| (w.id, w.pid)).collect();
     for candidate in &all {
         let app_pid = candidate.pid;
@@ -224,6 +238,7 @@ pub fn list(needs: Needs) -> Vec<Window> {
         let known = entries.iter().position(|entry| entry.0 == candidate.id);
         if known.is_some_and(|position| entries[position].2)
             || !hidden_space(connection, candidate.id)
+            || known.is_none() && !maybe_open(candidate.id, app_pid)
         {
             continue;
         }
@@ -285,7 +300,7 @@ pub fn list(needs: Needs) -> Vec<Window> {
         let titled = CGPreflightScreenCaptureAccess();
         empty.retain(|&pid| {
             !has_window(pid, &all, &showing, titled, |id| {
-                hidden_space(connection, id)
+                hidden_space(connection, id) && maybe_open(id, pid)
             })
         });
         for pid in empty {
@@ -454,6 +469,37 @@ fn has_window(
         w.pid == pid
             && (showing.contains(&w.id) || (!titled || !w.title.is_empty()) && elsewhere(w.id))
     })
+}
+
+/// The open windows on every Space, or None without an answer.
+fn open_windows(connection: i32) -> Option<HashSet<u32>> {
+    let spaces: Vec<_> = managed_spaces(connection)
+        .all
+        .iter()
+        .map(|&(id, _)| CFNumber::new_i64(id))
+        .collect();
+    let spaces = CFArray::from_retained_objects(&spaces);
+    let (mut set, mut clear) = (0, 0);
+    // SAFETY: connection is ours, spaces is a CFArray of Space IDs and both tags are valid pointers.
+    let ids = unsafe {
+        SLSCopyWindowsWithOptionsAndTags(
+            connection,
+            0,
+            spaces.as_opaque(),
+            OPEN_WINDOWS,
+            &mut set,
+            &mut clear,
+        )
+    };
+    // SAFETY: Copy rule; a non-null result is a +1 retained array.
+    let ids = unsafe { CFRetained::from_raw(NonNull::new(ids)?) };
+    // SAFETY: CFArray elements are CFType values; each element is downcast checked below.
+    let ids = unsafe { CFRetained::cast_unchecked::<CFArray<CFType>>(ids) };
+    let ids = ids.iter().filter_map(|value| {
+        let id = value.downcast::<CFNumber>().ok()?.as_i64()?;
+        u32::try_from(id).ok()
+    });
+    Some(ids.collect())
 }
 
 fn hidden_space(connection: i32, id: u32) -> bool {

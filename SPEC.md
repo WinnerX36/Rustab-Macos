@@ -134,6 +134,8 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
   Other Spaces: a second CG snapshot (all windows) gives layer 0 windows of regular apps that are off screen, have
   a non-empty kCGWindowName (needs Screen Recording; drops full-screen toolbar strips) and a non-empty private
   `SLSCopySpacesForWindows` mask 6 result. Any other window that is neither on screen nor minimized is dropped.
+  `SLSCopyWindowsWithOptionsAndTags` option 2 tells open windows from closed ones an app keeps (Keychain Access);
+  closed ones are dropped, unless the app is hidden.
   Titles are kept as reported (possibly empty); the panel falls back to the app name.
   Focus: AXMinimized=false if needed, AXRaise, AXMain=true, then AXFrontmost=true on the app element.
   Focus on another Space: `NSRunningApplication` activate first (only this moves the screen to the Space), `GetProcessForPID`, private `_SLPSSetFrontProcessWithOptions(psn, id, 0x200)`, then two
