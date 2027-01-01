@@ -36,10 +36,23 @@ define_class!(
     struct Effect;
 
     impl Effect {
-        // Tiles and labels never take the mouse.
+        // Tiles and labels never take the mouse; the search field does.
         #[unsafe(method(hitTest:))]
-        fn hit_test(&self, _point: NSPoint) -> *const Effect {
-            self
+        fn hit_test(&self, point: NSPoint) -> *const NSView {
+            let in_field = self.subviews().iter().any(|view| {
+                let (at, size) = (view.frame().origin, view.frame().size);
+                (at.x..at.x + size.width).contains(&point.x)
+                    && (at.y..at.y + size.height).contains(&point.y)
+                    && view
+                        .downcast::<NSTextField>()
+                        .is_ok_and(|field| field.isEditable())
+            });
+            if in_field {
+                // SAFETY: NSView's own method and signature.
+                return unsafe { msg_send![super(self), hitTest: point] };
+            }
+            let view: &NSView = self;
+            view
         }
 
         #[unsafe(method(acceptsFirstMouse:))]
@@ -954,6 +967,20 @@ pub(crate) fn start_search(session: u32) {
         ui.panel.makeKeyAndOrderFront(None);
         ui.panel.makeFirstResponder(Some(&field));
     });
+}
+
+/// Whether an input method has unfinished text in the search field.
+pub(crate) fn composing() -> bool {
+    let mut marked = false;
+    with_ui(|ui| {
+        marked = ui
+            .field
+            .as_ref()
+            .and_then(|field| field.currentEditor())
+            .and_then(|editor| editor.downcast::<NSTextView>().ok())
+            .is_some_and(|editor| editor.hasMarkedText());
+    });
+    marked
 }
 
 fn search_field(ui: &Ui, mtm: MainThreadMarker) -> Retained<NSTextField> {

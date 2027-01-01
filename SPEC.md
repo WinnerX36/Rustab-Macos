@@ -29,11 +29,12 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
   - Return switches, Esc cancels (while composing, both are the input method's), Up, Down, Tab, Shift-Tab and the
     set's own shortcut move the selection, Left and Right edit the text. Letters are text, never actions. Releasing
     the modifiers does not switch. Hover buttons and clicks work.
-  - An outside click or another window taking the keyboard cancels. Closing from search never fades.
+  - An outside click (not while composing: it may be on the input method's candidates) or another window taking the
+    keyboard cancels. A Return or Esc still held after the close is swallowed until it is let go. Closing from search never fades.
   - The search text is never logged.
 - Preview (`preview`, off): once the panel shows, the selected window's picture is drawn at the window's own place
   and size in a click-through panel just under the switcher. It is captured 60 ms after the selection settles,
-  only for that window. None without Screen Recording (checked at open), for minimized or windowless entries, or
+  only for that window. None without Screen Recording (checked at open), for minimized or windowless entries, after full screen changed it in this session, or
   when no picture can be obtained; the previous one is removed at once on every change and on close.
   `previewFade` (on) fades it in over 100 ms.
 - Mouse: hover selects (off) once the pointer has moved since open; a press selects and its release in the same tile

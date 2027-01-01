@@ -702,7 +702,12 @@ fn watch_outside_clicks() -> Vec<Retained<AnyObject>> {
         NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
     // Later, so a monitor is not removed from inside its own handler.
     let cancel = || DispatchQueue::main().exec_async(|| dispatch(HotkeyCommand::Cancel));
-    let elsewhere = RcBlock::new(move |_: NonNull<NSEvent>| cancel());
+    let elsewhere = RcBlock::new(move |_: NonNull<NSEvent>| {
+        // It may be on the input method's list of candidates.
+        if !panel::composing() {
+            cancel();
+        }
+    });
     let here = RcBlock::new(move |event: NonNull<NSEvent>| {
         let mtm = MainThreadMarker::new().expect("main thread");
         // SAFETY: AppKit passes a valid event.
@@ -861,7 +866,13 @@ fn acted(session: u32, id: u32, done: windows::Done) {
             }
             change(
                 |w| w.id != 0 && !w.minimized && !w.hidden,
-                |w| w.other_space = windows::on_other_space(w.id),
+                |w| {
+                    w.other_space = windows::on_other_space(w.id);
+                    // It moved, so the preview has no place to draw it.
+                    if w.id == id {
+                        w.center = None;
+                    }
+                },
             );
         }
     }

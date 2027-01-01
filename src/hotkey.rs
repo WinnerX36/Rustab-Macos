@@ -144,6 +144,15 @@ impl State {
         let word = &mut self.swallowed[usize::from(key / 128)];
         *word = if owned { *word | bit } else { *word & !bit };
     }
+
+    fn end(&mut self) {
+        // Return, Esc or keypad Enter may still be held: its repeats must not reach the next app.
+        if self.session.take().is_some() && self.searching && self.typing {
+            for key in [36, 53, 76] {
+                self.set_owned(key, true);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -187,7 +196,7 @@ pub(crate) fn end_session(session: u32) {
     let mut state = state();
     // A newer session may already be waiting in the main queue.
     if SESSION.load(Ordering::SeqCst) == session {
-        state.session = None;
+        state.end();
     }
 }
 
@@ -744,8 +753,15 @@ mod tests {
         send(&mut state, FlagsChanged, 0, NONE, false, None);
         send(&mut state, KeyUp, TAB, NONE, true, None);
         assert!(state.session.is_some());
+        // A Return held past the switch stays out of the next app; a new press gets there.
+        send(&mut state, KeyDown, 36, NONE, false, None);
+        state.end();
+        assert!(decide(&mut state, false, KeyDown, 36, NONE, true).swallow);
+        send(&mut state, KeyUp, 36, NONE, true, None);
+        send(&mut state, KeyDown, 36, NONE, false, None);
+        send(&mut state, KeyDown, 53, NONE, false, None);
+        send(&mut state, KeyUp, 53, NONE, false, None);
         // The next session starts out of search.
-        state.session = None;
         send(&mut state, KeyDown, TAB, CMD, true, Some(open(0, true)));
         send(
             &mut state,
