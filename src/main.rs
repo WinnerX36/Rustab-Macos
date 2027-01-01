@@ -1,6 +1,7 @@
 mod capture;
 mod hotkey;
 mod panel;
+mod settings;
 mod windows;
 
 use std::cell::{Cell, OnceCell};
@@ -16,8 +17,8 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{AllocAnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationDelegate, NSControlStateValueOff, NSControlStateValueOn, NSEvent,
-    NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
+    NSApplication, NSApplicationDelegate, NSButton, NSControlStateValueOff, NSControlStateValueOn,
+    NSEvent, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSPopUpButton, NSStatusBar, NSStatusItem,
     NSVariableStatusItemLength, NSWorkspace,
 };
 use objc2_application_services::{
@@ -26,16 +27,16 @@ use objc2_application_services::{
 };
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFType};
 use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
-use objc2_foundation::{NSArray, NSData, NSProcessInfo, NSSize, NSString, NSURL, NSUserDefaults};
+use objc2_foundation::{NSArray, NSData, NSProcessInfo, NSSize, NSString, NSURL};
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 use panel::Style;
+use settings::Options;
 use windows::Window;
 
-const STYLE_KEY: &str = "style";
-/// Menu item tags; other items have tag 0.
-const STYLE_TAGS: [(isize, Style); 2] = [(1, Style::Thumbnails), (2, Style::Titles)];
-const STATUS_TAG: isize = 3;
-const LOGIN_TAG: isize = 4;
+/// Menu item tags; other items have tag 0. Style items are STYLE_TAG + index in `Style::ALL`.
+const STATUS_TAG: isize = 1;
+const LOGIN_TAG: isize = 2;
+const STYLE_TAG: isize = 10;
 
 static LOG: OnceLock<Mutex<File>> = OnceLock::new();
 
@@ -72,18 +73,25 @@ define_class!(
 
         #[unsafe(method(setStyle:))]
         fn set_style(&self, sender: &NSMenuItem) {
-            let tag = sender.tag();
-            if let Some(&(_, style)) = STYLE_TAGS.iter().find(|(other, _)| *other == tag) {
-                let value = NSString::from_str(style.name());
-                // SAFETY: a string is a valid property list value.
-                unsafe {
-                    NSUserDefaults::standardUserDefaults()
-                        .setObject_forKey(Some(&value), &NSString::from_str(STYLE_KEY));
-                }
-                if let Some(menu) = MENU.with(|slot| slot.get().cloned()) {
-                    mark_style(&menu, style);
-                }
+            let index = usize::try_from(sender.tag() - STYLE_TAG).ok();
+            if let Some(&style) = index.and_then(|index| Style::ALL.get(index)) {
+                settings::set_style(style);
             }
+        }
+
+        #[unsafe(method(openSettings:))]
+        fn open_settings(&self, _sender: Option<&AnyObject>) {
+            settings::open(self);
+        }
+
+        #[unsafe(method(setChoice:))]
+        fn set_choice(&self, sender: &NSPopUpButton) {
+            settings::set_choice(sender);
+        }
+
+        #[unsafe(method(setStatusIcons:))]
+        fn set_status_icons(&self, sender: &NSButton) {
+            settings::set_status_icons(sender);
         }
     }
 
@@ -210,16 +218,15 @@ fn menu_bar(mtm: MainThreadMarker) -> (Retained<NSStatusItem>, Retained<MenuTarg
     // An item without an action is disabled automatically.
     add("", None, STATUS_TAG);
     separator();
-    for (tag, style) in STYLE_TAGS {
-        add(style.name(), Some(sel!(setStyle:)), tag);
+    for (tag, style) in (STYLE_TAG..).zip(Style::ALL) {
+        add(style.label(), Some(sel!(setStyle:)), tag);
     }
     separator();
+    add("ตั้งค่า…", Some(sel!(openSettings:)), 0);
     add("เปิดเองตอน login", Some(sel!(toggleLogin:)), LOGIN_TAG);
     separator();
     add("Report Bug", Some(sel!(reportBug:)), 0);
     add("Quit", Some(sel!(terminate:)), 0);
-    mark_style(&menu, stored_style());
-    refresh_menu(&menu);
     menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
     item.setMenu(Some(&menu));
     MENU.with(|slot| _ = slot.set(menu));
@@ -240,12 +247,22 @@ fn refresh_menu(menu: &NSMenu) {
     if let Some(item) = menu.itemWithTag(LOGIN_TAG) {
         // SAFETY: mainAppService and status have no preconditions.
         let status = unsafe { SMAppService::mainAppService().status() };
-        item.setState(if status == SMAppServiceStatus::Enabled {
-            NSControlStateValueOn
-        } else {
-            NSControlStateValueOff
-        });
+        set_checked(&item, status == SMAppServiceStatus::Enabled);
     }
+    let current = Options::load().style;
+    for (tag, &style) in (STYLE_TAG..).zip(Style::ALL) {
+        if let Some(item) = menu.itemWithTag(tag) {
+            set_checked(&item, style == current);
+        }
+    }
+}
+
+fn set_checked(item: &NSMenuItem, on: bool) {
+    item.setState(if on {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
+    });
 }
 
 fn status_text(trusted: bool, tap: bool, screen_recording: bool) -> String {
@@ -280,23 +297,6 @@ fn toggle_login() {
     // SAFETY: as above.
     let status = unsafe { SMAppService::mainAppService().status() };
     log(format!("login item status={}", status.0));
-}
-
-fn stored_style() -> Style {
-    let value = NSUserDefaults::standardUserDefaults().stringForKey(&NSString::from_str(STYLE_KEY));
-    Style::from_name(value.map(|value| value.to_string()).as_deref())
-}
-
-fn mark_style(menu: &NSMenu, current: Style) {
-    for (tag, style) in STYLE_TAGS {
-        if let Some(item) = menu.itemWithTag(tag) {
-            item.setState(if style == current {
-                NSControlStateValueOn
-            } else {
-                NSControlStateValueOff
-            });
-        }
-    }
 }
 
 fn log_directory() -> Option<PathBuf> {
@@ -347,7 +347,7 @@ fn report_bug() {
         unsafe { AXIsProcessTrusted() },
         hotkey::tap_running(),
         CGPreflightScreenCaptureAccess(),
-        stored_style().name(),
+        Options::load().style.name(),
         lines[lines.len().saturating_sub(50)..].join("\n"),
     );
     let path = directory.join(format!("report-{seconds}.md"));
@@ -426,10 +426,10 @@ fn step(forward: bool) {
     }
 
     let mut list = windows::list();
+    let other = list.iter().filter(|window| window.other_space).count();
     log(format!(
-        "list count={} other_space={} elapsed_ms={:.2}",
+        "list count={} other_space={other} elapsed_ms={:.2}",
         list.len(),
-        list.iter().filter(|window| window.other_space).count(),
         started.elapsed().as_secs_f64() * 1000.0
     ));
     let front = NSWorkspace::sharedWorkspace()
@@ -443,14 +443,13 @@ fn step(forward: bool) {
     }
     // Other-Space windows are one contiguous run.
     if let Some(start) = list.iter().position(|window| window.other_space) {
-        let len = list[start..].iter().take_while(|w| w.other_space).count();
         let recent = RECENT.take();
-        windows::sort_recent(&mut list[start..start + len], &recent, |window| window.id);
+        windows::sort_recent(&mut list[start..start + other], &recent, |window| window.id);
         RECENT.set(recent);
     }
     let selected = windows::initial_selection(list.len(), forward, first_is_frontmost);
     if !list.is_empty() {
-        let requests = panel::show(&list, selected, stored_style());
+        let requests = panel::show(&list, selected, Options::load());
         log(format!(
             "panel shown elapsed_ms={:.2}",
             started.elapsed().as_secs_f64() * 1000.0

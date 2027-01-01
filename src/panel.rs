@@ -7,60 +7,194 @@ use objc2_app_kit::{
     NSAccessibility, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua,
     NSAppearanceNameDarkAqua, NSBackingStoreType, NSColor, NSEvent, NSFont, NSImage,
     NSImageScaling, NSImageView, NSLineBreakMode, NSPanel, NSPopUpMenuWindowLevel,
-    NSRunningApplication, NSScreen, NSTextField, NSView, NSVisualEffectMaterial,
+    NSRunningApplication, NSScreen, NSTextAlignment, NSTextField, NSView, NSVisualEffectMaterial,
     NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_graphics::CGImage;
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString};
 
+use crate::settings::Options;
 use crate::windows::Window;
 
-const PANEL_PADDING: f64 = 28.0;
-const PANEL_RADIUS: f64 = 36.0;
 const GAP: f64 = 12.0;
-const TILE_PADDING: f64 = 12.0;
-const ICON: f64 = 28.0;
-const TITLE_HEIGHT: f64 = 22.0;
 const HEADER_GAP: f64 = 8.0;
-const BADGE: f64 = 18.0;
-const THUMB_HEIGHT: f64 = 178.0;
-const MIN_THUMB_HEIGHT: f64 = 60.0;
-const MIN_THUMB_WIDTH: f64 = 120.0;
-const MAX_THUMB_WIDTH: f64 = 320.0;
-const LARGE_ICON: f64 = 96.0;
-const LIST_PADDING: f64 = 8.0;
-const LIST_RADIUS: f64 = 16.0;
-const ROW_HEIGHT: f64 = 42.0;
-const ROW_PADDING: f64 = 10.0;
-const ROW_ICON: f64 = 26.0;
-const ROW_ICON_GAP: f64 = 10.0;
-const ROW_FONT: f64 = 18.0;
-const MIN_LIST_WIDTH: f64 = 320.0;
-const MAX_LIST_WIDTH: f64 = 640.0;
 
-/// The look of the switcher.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) enum Style {
-    #[default]
-    Thumbnails,
-    Titles,
+/// A setting with fixed choices: stored value and the text shown for it.
+macro_rules! choice {
+    ($name:ident, $default:ident, $($variant:ident = $key:literal, $label:literal;)+) => {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub(crate) enum $name {
+            $($variant),+
+        }
+
+        impl $name {
+            pub(crate) const ALL: &[$name] = &[$($name::$variant),+];
+
+            /// Stored preference value.
+            pub(crate) fn name(self) -> &'static str {
+                match self {
+                    $($name::$variant => $key),+
+                }
+            }
+
+            pub(crate) fn label(self) -> &'static str {
+                match self {
+                    $($name::$variant => $label),+
+                }
+            }
+
+            /// Unknown and missing values fall back to the default.
+            pub(crate) fn from_name(name: Option<&str>) -> $name {
+                $name::ALL
+                    .iter()
+                    .copied()
+                    .find(|value| name == Some(value.name()))
+                    .unwrap_or($name::$default)
+            }
+        }
+    };
 }
 
-impl Style {
-    /// Stored preference value and menu title.
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Style::Thumbnails => "Thumbnails",
-            Style::Titles => "Titles",
+choice!(Style, Thumbnails,
+    Thumbnails = "Thumbnails", "Thumbnails";
+    AppIcons = "App Icons", "App Icons";
+    Titles = "Titles", "Titles";
+);
+choice!(Size, Medium,
+    Small = "small", "เล็ก";
+    Medium = "medium", "กลาง";
+    Large = "large", "ใหญ่";
+);
+choice!(Theme, ByStyle,
+    ByStyle = "style", "ตามแบบ";
+    System = "system", "ตามระบบ";
+    Light = "light", "สว่าง";
+    Dark = "dark", "มืด";
+);
+choice!(TitleText, Window,
+    Window = "window", "ชื่อหน้าต่าง";
+    App = "app", "ชื่อแอป";
+    Both = "both", "ชื่อแอป - ชื่อหน้าต่าง";
+);
+choice!(Truncation, End,
+    End = "end", "ท้าย";
+    Middle = "middle", "กลาง";
+    Start = "start", "ต้น";
+);
+
+impl Theme {
+    /// None follows the system.
+    fn dark(self, style: Style) -> Option<bool> {
+        match (self, style) {
+            (Theme::Light, _) | (Theme::ByStyle, Style::Thumbnails) => Some(false),
+            (Theme::Dark, _) | (Theme::ByStyle, Style::Titles) => Some(true),
+            (Theme::System, _) | (Theme::ByStyle, Style::AppIcons) => None,
         }
     }
+}
 
-    /// Unknown and missing values fall back to thumbnails.
-    pub(crate) fn from_name(name: Option<&str>) -> Style {
-        if name == Some(Style::Titles.name()) {
-            Style::Titles
-        } else {
-            Style::default()
+/// The text shown for a window; an empty title falls back to the app name.
+fn title_text(app: &str, title: &str, mode: TitleText) -> String {
+    match mode {
+        TitleText::App => app.into(),
+        _ if title.is_empty() => app.into(),
+        TitleText::Window => title.into(),
+        TitleText::Both => format!("{app} - {title}"),
+    }
+}
+
+/// Every number that depends on style and size, in points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Metrics {
+    /// Panel edge to tiles, and panel corner radius.
+    padding: f64,
+    panel_radius: f64,
+    /// Selection corner radius and border.
+    radius: f64,
+    border: f64,
+    tile_padding: f64,
+    /// Small app icon beside the title, and the space after it.
+    icon: f64,
+    icon_gap: f64,
+    /// Tile height above the picture.
+    header: f64,
+    /// Thumbnail height or app icon side, and how far it may shrink.
+    image: f64,
+    min_image: f64,
+    /// Picture width limits; for the title list, panel width limits.
+    min_width: f64,
+    max_width: f64,
+    /// Title list row.
+    row: f64,
+    /// Strip under the grid for the selected name, and the narrowest panel that holds it.
+    footer: f64,
+    min_panel: f64,
+    /// App icon on a tile without a thumbnail.
+    fallback_icon: f64,
+    font: f64,
+    text_height: f64,
+    badge: f64,
+}
+
+impl Metrics {
+    fn new(style: Style, size: Size) -> Metrics {
+        let scale = match size {
+            Size::Small => 0.8,
+            Size::Medium => 1.0,
+            Size::Large => 1.25,
+        };
+        let s = |points: f64| (points * scale).round();
+        let base = Metrics {
+            padding: 28.0,
+            panel_radius: 36.0,
+            radius: 16.0,
+            border: 3.0,
+            tile_padding: 12.0,
+            icon: s(28.0),
+            icon_gap: 6.0,
+            header: s(28.0) + HEADER_GAP,
+            image: s(178.0),
+            min_image: 60.0,
+            min_width: s(120.0),
+            max_width: s(320.0),
+            row: 0.0,
+            footer: 0.0,
+            min_panel: 0.0,
+            fallback_icon: s(96.0),
+            font: s(17.0),
+            text_height: s(22.0),
+            badge: s(18.0),
+        };
+        match style {
+            Style::Thumbnails => base,
+            Style::AppIcons => Metrics {
+                padding: 20.0,
+                panel_radius: 28.0,
+                tile_padding: 10.0,
+                header: 0.0,
+                image: s(96.0),
+                min_image: 48.0,
+                min_width: 48.0,
+                max_width: s(96.0),
+                footer: s(22.0) + HEADER_GAP,
+                min_panel: s(360.0),
+                font: s(15.0),
+                ..base
+            },
+            Style::Titles => Metrics {
+                padding: 8.0,
+                panel_radius: 16.0,
+                radius: 6.0,
+                border: 2.0,
+                tile_padding: 10.0,
+                icon: s(26.0),
+                icon_gap: 10.0,
+                min_width: s(320.0),
+                max_width: s(640.0),
+                row: s(42.0),
+                font: s(18.0),
+                ..base
+            },
         }
     }
 }
@@ -91,8 +225,8 @@ fn aspect((w, h): (f64, f64)) -> f64 {
     }
 }
 
-fn thumb_width(window: (f64, f64), height: f64) -> f64 {
-    (height * aspect(window)).clamp(MIN_THUMB_WIDTH, MAX_THUMB_WIDTH)
+fn thumb_width(window: (f64, f64), height: f64, m: &Metrics) -> f64 {
+    (height * aspect(window)).clamp(m.min_width, m.max_width)
 }
 
 /// Displayed image size: the window scaled to fit inside the thumbnail area.
@@ -105,17 +239,18 @@ fn fit(window: (f64, f64), area: (f64, f64)) -> (f64, f64) {
     }
 }
 
-fn layout(sizes: &[(f64, f64)], max: (f64, f64), selected: Option<usize>) -> Layout {
-    let inner_width = max.0 - 2.0 * PANEL_PADDING;
-    let inner_height = max.1 - 2.0 * PANEL_PADDING;
-    let mut thumb_height = THUMB_HEIGHT;
+/// Grid of tiles, for Thumbnails and App Icons.
+fn layout(sizes: &[(f64, f64)], max: (f64, f64), selected: Option<usize>, m: &Metrics) -> Layout {
+    let inner_width = max.0 - 2.0 * m.padding;
+    let inner_height = max.1 - 2.0 * m.padding - m.footer;
+    let mut thumb_height = m.image;
     loop {
-        let tile_height = TILE_PADDING * 2.0 + ICON + HEADER_GAP + thumb_height;
+        let tile_height = m.tile_padding * 2.0 + m.header + thumb_height;
         // Each row: (first window index, tile widths, total width).
         let mut rows: Vec<(usize, Vec<f64>, f64)> = Vec::new();
         for (index, &size) in sizes.iter().enumerate() {
-            let thumb = thumb_width(size, thumb_height);
-            let width = (thumb + 2.0 * TILE_PADDING).min(inner_width);
+            let thumb = thumb_width(size, thumb_height, m);
+            let width = (thumb + 2.0 * m.tile_padding).min(inner_width);
             match rows.last_mut() {
                 Some((_, widths, total)) if *total + GAP + width <= inner_width => {
                     widths.push(width);
@@ -125,8 +260,8 @@ fn layout(sizes: &[(f64, f64)], max: (f64, f64), selected: Option<usize>) -> Lay
             }
         }
         let fitting = (((inner_height + GAP) / (tile_height + GAP)) as usize).max(1);
-        if rows.len() > fitting && thumb_height > MIN_THUMB_HEIGHT {
-            thumb_height = (thumb_height - 10.0).max(MIN_THUMB_HEIGHT);
+        if rows.len() > fitting && thumb_height > m.min_image {
+            thumb_height = (thumb_height - 10.0).max(m.min_image);
             continue;
         }
 
@@ -140,13 +275,13 @@ fn layout(sizes: &[(f64, f64)], max: (f64, f64), selected: Option<usize>) -> Lay
         let widest = visible.iter().map(|row| row.2).fold(0.0, f64::max);
         let count = visible.len() as f64;
         let size = (
-            widest + 2.0 * PANEL_PADDING,
-            count * tile_height + (count - 1.0).max(0.0) * GAP + 2.0 * PANEL_PADDING,
+            (widest + 2.0 * m.padding).max(m.min_panel.min(max.0)),
+            count * tile_height + (count - 1.0).max(0.0) * GAP + 2.0 * m.padding + m.footer,
         );
         let mut tiles = Vec::new();
         for (row, (_, widths, total)) in visible.iter().enumerate() {
             let mut x = (size.0 - total) / 2.0;
-            let y = PANEL_PADDING + row as f64 * (tile_height + GAP);
+            let y = m.padding + row as f64 * (tile_height + GAP);
             for &w in widths {
                 tiles.push(Frame {
                     x,
@@ -167,23 +302,29 @@ fn layout(sizes: &[(f64, f64)], max: (f64, f64), selected: Option<usize>) -> Lay
 }
 
 /// One page of equal rows; `widest` is the longest row content over all windows.
-fn title_layout(count: usize, widest: f64, max: (f64, f64), selected: Option<usize>) -> Layout {
-    let width = (widest + 2.0 * LIST_PADDING)
-        .clamp(MIN_LIST_WIDTH, MAX_LIST_WIDTH)
+fn title_layout(
+    count: usize,
+    widest: f64,
+    max: (f64, f64),
+    selected: Option<usize>,
+    m: &Metrics,
+) -> Layout {
+    let width = (widest + 2.0 * m.padding)
+        .clamp(m.min_width, m.max_width)
         .min(max.0);
-    let fitting = (((max.1 - 2.0 * LIST_PADDING) / ROW_HEIGHT) as usize).max(1);
+    let fitting = (((max.1 - 2.0 * m.padding) / m.row) as usize).max(1);
     let first = selected.unwrap_or(0) / fitting * fitting;
     let visible = count.saturating_sub(first).min(fitting);
     let tiles = (0..visible)
         .map(|row| Frame {
-            x: LIST_PADDING,
-            y: LIST_PADDING + row as f64 * ROW_HEIGHT,
-            w: width - 2.0 * LIST_PADDING,
-            h: ROW_HEIGHT,
+            x: m.padding,
+            y: m.padding + row as f64 * m.row,
+            w: width - 2.0 * m.padding,
+            h: m.row,
         })
         .collect();
     Layout {
-        size: (width, visible as f64 * ROW_HEIGHT + 2.0 * LIST_PADDING),
+        size: (width, visible as f64 * m.row + 2.0 * m.padding),
         thumb_height: 0.0,
         first,
         tiles,
@@ -193,6 +334,8 @@ fn title_layout(count: usize, widest: f64, max: (f64, f64), selected: Option<usi
 struct Item {
     title: String,
     minimized: bool,
+    /// Draw the minimized badge.
+    badge: bool,
     size: (f64, f64),
     icon: Option<Retained<NSImage>>,
     thumbnail: Option<Retained<NSImage>>,
@@ -212,6 +355,11 @@ struct Ui {
     first: usize,
     thumb_height: f64,
     style: Style,
+    metrics: Metrics,
+    truncation: Truncation,
+    dark: bool,
+    /// Selected window's name under the App Icons grid.
+    name: Option<Retained<NSTextField>>,
     /// Width of the longest title row; only used by the title list.
     widest: f64,
     max: (f64, f64),
@@ -243,7 +391,7 @@ pub(crate) fn warm_up() {
 pub(crate) type Request = (usize, u32, usize, usize);
 
 /// Shows the panel with icons and returns the thumbnails it wants.
-pub(crate) fn show(windows: &[Window], selected: Option<usize>, style: Style) -> Vec<Request> {
+pub(crate) fn show(windows: &[Window], selected: Option<usize>, options: Options) -> Vec<Request> {
     let mtm = MainThreadMarker::new().expect("main thread");
     let mut ui = UI.take().unwrap_or_else(|| Box::new(create(mtm)));
     let Some((screen, scale)) = screen(mtm) else {
@@ -257,29 +405,30 @@ pub(crate) fn show(windows: &[Window], selected: Option<usize>, style: Style) ->
     ui.items = windows
         .iter()
         .map(|window| Item {
-            title: window.title.clone(),
+            title: title_text(&window.app_name, &window.title, options.title_text),
             minimized: window.minimized,
+            badge: window.minimized && options.status_icons,
             size: window.size,
             icon: NSRunningApplication::runningApplicationWithProcessIdentifier(window.pid)
                 .and_then(|app| app.icon()),
             thumbnail: None,
         })
         .collect();
+    let style = options.style;
     ui.style = style;
-    ui.widest = match style {
-        Style::Thumbnails => 0.0,
-        Style::Titles => ui
-            .items
-            .iter()
-            .map(|item| {
-                let label = title_label(&item.title, style, mtm);
-                let badge = if item.minimized { BADGE + 6.0 } else { 0.0 };
-                2.0 * ROW_PADDING + ROW_ICON + ROW_ICON_GAP + label.frame().size.width + badge
-            })
-            .fold(0.0, f64::max)
-            .ceil(),
+    ui.metrics = Metrics::new(style, options.size);
+    ui.truncation = options.truncation;
+    ui.dark = apply_theme(
+        &ui.panel,
+        &ui.effect,
+        &ui.metrics,
+        options.theme.dark(style),
+    );
+    ui.widest = if style == Style::Titles {
+        title_widest(&ui, mtm)
+    } else {
+        0.0
     };
-    apply_style(&ui.panel, &ui.effect, style);
     rebuild(&mut ui, mtm);
     ui.panel.orderFrontRegardless();
     let requests = windows
@@ -288,7 +437,7 @@ pub(crate) fn show(windows: &[Window], selected: Option<usize>, style: Style) ->
         .enumerate()
         .filter(|(_, window)| !window.minimized)
         .map(|(index, window)| {
-            let thumb = thumb_width(window.size, ui.thumb_height);
+            let thumb = thumb_width(window.size, ui.thumb_height, &ui.metrics);
             let (w, h) = fit(window.size, (thumb, ui.thumb_height));
             let pixels = |points: f64| (points * scale).round().max(1.0) as usize;
             (index, window.id, pixels(w), pixels(h))
@@ -310,9 +459,10 @@ pub(crate) fn update(selected: Option<usize>) {
                 .and_then(|index| index.checked_sub(ui.first))
                 .and_then(|offset| ui.tiles.get(offset))
             {
-                set_selected(&tile.view, on, ui.style);
+                set_selected(&tile.view, on, &ui.metrics, ui.dark);
             }
         }
+        show_name(ui);
     });
 }
 
@@ -332,8 +482,10 @@ pub(crate) fn set_thumbnail(index: usize, image: &CGImage) {
             .and_then(|offset| ui.tiles.get(offset))
         {
             let area = tile.view.frame().size;
-            let area = (area.width - 2.0 * TILE_PADDING, ui.thumb_height);
-            set_picture(&tile.picture, &image, fit(item.size, area), area, true);
+            let padding = ui.metrics.tile_padding;
+            let area = (area.width - 2.0 * padding, ui.thumb_height);
+            let size = fit(item.size, area);
+            set_picture(&tile.picture, &image, size, area, padding, true);
         }
     });
 }
@@ -345,11 +497,14 @@ pub(crate) fn hide() {
         for tile in ui.tiles.drain(..) {
             tile.view.removeFromSuperview();
         }
+        if let Some(name) = ui.name.take() {
+            name.removeFromSuperview();
+        }
         ui.items.clear();
     });
 }
 
-fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+pub(crate) fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
 }
 
@@ -374,21 +529,18 @@ fn style_layer(view: &NSView, radius: f64, border: f64, color: &NSColor, fill: &
     }
 }
 
-fn set_selected(view: &NSView, selected: bool, style: Style) {
+fn set_selected(view: &NSView, selected: bool, m: &Metrics, dark: bool) {
     let clear = NSColor::clearColor();
-    let (radius, border) = match style {
-        Style::Thumbnails => (16.0, 3.0),
-        Style::Titles => (6.0, 2.0),
-    };
     if selected {
-        let accent = match style {
-            Style::Thumbnails => NSColor::controlAccentColor(),
-            Style::Titles => NSColor::colorWithSRGBRed_green_blue_alpha(0.45, 0.72, 1.0, 1.0),
+        let accent = if dark {
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.45, 0.72, 1.0, 1.0)
+        } else {
+            NSColor::controlAccentColor()
         };
         let fill = accent.colorWithAlphaComponent(0.25);
-        style_layer(view, radius, border, &accent, &fill);
+        style_layer(view, m.radius, m.border, &accent, &fill);
     } else {
-        style_layer(view, radius, 0.0, &clear, &clear);
+        style_layer(view, m.radius, 0.0, &clear, &clear);
     }
     view.setAccessibilitySelected(selected);
 }
@@ -425,8 +577,12 @@ fn create(mtm: MainThreadMarker) -> Ui {
         tiles: Vec::new(),
         selected: None,
         first: 0,
-        thumb_height: THUMB_HEIGHT,
-        style: Style::default(),
+        thumb_height: 0.0,
+        style: Style::Thumbnails,
+        metrics: Metrics::new(Style::Thumbnails, Size::Medium),
+        truncation: Truncation::End,
+        dark: false,
+        name: None,
         widest: 0.0,
         max: (0.0, 0.0),
         screen: frame,
@@ -434,29 +590,33 @@ fn create(mtm: MainThreadMarker) -> Ui {
     }
 }
 
-/// The panel is reused, so every open sets the whole look.
-fn apply_style(panel: &NSPanel, effect: &NSVisualEffectView, style: Style) {
+/// The panel is reused, so every open sets the whole look. Returns whether it came out dark.
+fn apply_theme(
+    panel: &NSPanel,
+    effect: &NSVisualEffectView,
+    m: &Metrics,
+    dark: Option<bool>,
+) -> bool {
     // SAFETY: the appearance names are immutable AppKit constants.
-    let (appearance, material, radius, border) = unsafe {
-        match style {
-            Style::Thumbnails => (
-                NSAppearanceNameAqua,
-                NSVisualEffectMaterial::Popover,
-                PANEL_RADIUS,
-                0.6,
-            ),
-            Style::Titles => (
-                NSAppearanceNameDarkAqua,
-                NSVisualEffectMaterial::Sidebar,
-                LIST_RADIUS,
-                0.2,
-            ),
-        }
+    let (aqua, dark_aqua) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
+    let appearance =
+        dark.and_then(|dark| NSAppearance::appearanceNamed(if dark { dark_aqua } else { aqua }));
+    panel.setAppearance(appearance.as_deref());
+    let dark = dark.unwrap_or_else(|| {
+        panel
+            .effectiveAppearance()
+            .bestMatchFromAppearancesWithNames(&NSArray::from_slice(&[aqua, dark_aqua]))
+            .is_some_and(|name| &*name == dark_aqua)
+    });
+    let (material, border) = if dark {
+        (NSVisualEffectMaterial::Sidebar, 0.2)
+    } else {
+        (NSVisualEffectMaterial::Popover, 0.6)
     };
-    panel.setAppearance(NSAppearance::appearanceNamed(appearance).as_deref());
     effect.setMaterial(material);
     let border = NSColor::colorWithWhite_alpha(1.0, border);
-    style_layer(effect, radius, 1.0, &border, &NSColor::clearColor());
+    style_layer(effect, m.panel_radius, 1.0, &border, &NSColor::clearColor());
+    dark
 }
 
 /// Visible frame and backing scale of the screen under the pointer, else the main screen.
@@ -477,13 +637,16 @@ fn screen(mtm: MainThreadMarker) -> Option<(NSRect, f64)> {
 }
 
 fn current_layout(ui: &Ui) -> Layout {
-    match ui.style {
-        Style::Thumbnails => {
-            let sizes: Vec<_> = ui.items.iter().map(|item| item.size).collect();
-            layout(&sizes, ui.max, ui.selected)
+    let m = &ui.metrics;
+    let sizes: Vec<_> = match ui.style {
+        Style::Thumbnails => ui.items.iter().map(|item| item.size).collect(),
+        // Square icons.
+        Style::AppIcons => vec![(1.0, 1.0); ui.items.len()],
+        Style::Titles => {
+            return title_layout(ui.items.len(), ui.widest, ui.max, ui.selected, m);
         }
-        Style::Titles => title_layout(ui.items.len(), ui.widest, ui.max, ui.selected),
-    }
+    };
+    layout(&sizes, ui.max, ui.selected, m)
 }
 
 fn rebuild(ui: &mut Ui, mtm: MainThreadMarker) {
@@ -502,18 +665,41 @@ fn rebuild(ui: &mut Ui, mtm: MainThreadMarker) {
     for (offset, frame) in layout.tiles.iter().enumerate() {
         let index = layout.first + offset;
         // AppKit has a bottom-left origin.
-        let tile = create_tile(
-            mtm,
-            &ui.items[index],
-            rect(frame.x, height - frame.y - frame.h, frame.w, frame.h),
-            layout.thumb_height,
-            ui.style,
-        );
-        set_selected(&tile.view, ui.selected == Some(index), ui.style);
+        let frame = rect(frame.x, height - frame.y - frame.h, frame.w, frame.h);
+        let tile = create_tile(mtm, ui, &ui.items[index], frame);
+        let selected = ui.selected == Some(index);
+        set_selected(&tile.view, selected, &ui.metrics, ui.dark);
         ui.effect.addSubview(&tile.view);
         ui.tiles.push(tile);
     }
+    if let Some(name) = ui.name.take() {
+        name.removeFromSuperview();
+    }
+    if ui.style == Style::AppIcons {
+        let m = ui.metrics;
+        let name = title_label("", ui, mtm);
+        name.setAlignment(NSTextAlignment::Center);
+        name.setFrame(rect(
+            m.padding,
+            (m.padding + m.footer - m.text_height) / 2.0,
+            width - 2.0 * m.padding,
+            m.text_height,
+        ));
+        ui.effect.addSubview(&name);
+        ui.name = Some(name);
+        show_name(ui);
+    }
     ui.panel.invalidateShadow();
+}
+
+fn show_name(ui: &Ui) {
+    if let Some(name) = &ui.name {
+        let title = ui
+            .selected
+            .and_then(|selected| ui.items.get(selected))
+            .map_or("", |item| &item.title);
+        name.setStringValue(&NSString::from_str(title));
+    }
 }
 
 fn image_view(
@@ -533,11 +719,12 @@ fn set_picture(
     image: &NSImage,
     size: (f64, f64),
     area: (f64, f64),
+    padding: f64,
     thumbnail: bool,
 ) {
     view.setFrame(rect(
-        TILE_PADDING + (area.0 - size.0) / 2.0,
-        TILE_PADDING + (area.1 - size.1) / 2.0,
+        padding + (area.0 - size.0) / 2.0,
+        padding + (area.1 - size.1) / 2.0,
         size.0,
         size.1,
     ));
@@ -549,93 +736,114 @@ fn set_picture(
 }
 
 /// A single-line title label, sized to its text.
-fn title_label(title: &str, style: Style, mtm: MainThreadMarker) -> Retained<NSTextField> {
-    let (size, color) = match style {
-        Style::Thumbnails => (17.0, NSColor::labelColor()),
-        Style::Titles => (ROW_FONT, NSColor::whiteColor()),
+fn title_label(title: &str, ui: &Ui, mtm: MainThreadMarker) -> Retained<NSTextField> {
+    let color = if ui.dark {
+        NSColor::whiteColor()
+    } else {
+        NSColor::labelColor()
     };
     let label = NSTextField::labelWithString(&NSString::from_str(title), mtm);
-    label.setFont(Some(&NSFont::systemFontOfSize(size)));
+    label.setFont(Some(&NSFont::systemFontOfSize(ui.metrics.font)));
     label.setTextColor(Some(&color));
-    label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    label.setLineBreakMode(match ui.truncation {
+        Truncation::End => NSLineBreakMode::ByTruncatingTail,
+        Truncation::Middle => NSLineBreakMode::ByTruncatingMiddle,
+        Truncation::Start => NSLineBreakMode::ByTruncatingHead,
+    });
     label.setMaximumNumberOfLines(1);
     label.sizeToFit();
     label
 }
 
-fn create_tile(
-    mtm: MainThreadMarker,
-    item: &Item,
-    frame: NSRect,
-    thumb_height: f64,
-    style: Style,
-) -> Tile {
+/// Room the minimized badge takes at the end of a header or row.
+fn badge_width(item: &Item, m: &Metrics) -> f64 {
+    if item.badge { m.badge + 6.0 } else { 0.0 }
+}
+
+/// Width of the longest title row, measured with one label.
+fn title_widest(ui: &Ui, mtm: MainThreadMarker) -> f64 {
+    let m = &ui.metrics;
+    let label = title_label("", ui, mtm);
+    ui.items
+        .iter()
+        .map(|item| {
+            label.setStringValue(&NSString::from_str(&item.title));
+            label.sizeToFit();
+            let text = label.frame().size.width;
+            2.0 * m.tile_padding + m.icon + m.icon_gap + text + badge_width(item, m)
+        })
+        .fold(0.0, f64::max)
+        .ceil()
+}
+
+fn create_tile(mtm: MainThreadMarker, ui: &Ui, item: &Item, frame: NSRect) -> Tile {
+    let (m, style, thumb_height) = (&ui.metrics, ui.style, ui.thumb_height);
     let view = NSView::initWithFrame(NSView::alloc(mtm), frame);
-    let area = (frame.size.width - 2.0 * TILE_PADDING, thumb_height);
-    let (padding, icon_side, icon_gap, header_y) = match style {
-        Style::Thumbnails => (
-            TILE_PADDING,
-            ICON,
-            6.0,
-            TILE_PADDING + thumb_height + HEADER_GAP,
-        ),
-        Style::Titles => (
-            ROW_PADDING,
-            ROW_ICON,
-            ROW_ICON_GAP,
-            (frame.size.height - ROW_ICON) / 2.0,
-        ),
+    let area = (frame.size.width - 2.0 * m.tile_padding, thumb_height);
+    let padding = m.tile_padding;
+    // Bottom of the small icon's line.
+    let header_y = if style == Style::Titles {
+        (frame.size.height - m.icon) / 2.0
+    } else {
+        padding + thumb_height + HEADER_GAP
     };
 
-    let icon = image_view(
-        mtm,
-        rect(padding, header_y, icon_side, icon_side),
-        item.icon.as_deref(),
-    );
-    view.addSubview(&icon);
-
-    let badge = if item.minimized { BADGE + 6.0 } else { 0.0 };
-    let label = title_label(&item.title, style, mtm);
-    let title_height = match style {
-        Style::Thumbnails => TITLE_HEIGHT,
-        Style::Titles => label.frame().size.height,
-    };
-    label.setFrame(rect(
-        padding + icon_side + icon_gap,
-        header_y + (icon_side - title_height) / 2.0,
-        (frame.size.width - 2.0 * padding - icon_side - icon_gap - badge).max(0.0),
-        title_height,
-    ));
-    view.addSubview(&label);
-
-    if item.minimized {
-        let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-            &NSString::from_str("minus.circle"),
-            Some(&NSString::from_str("minimized")),
-        );
-        let badge = image_view(
+    // App Icons tiles are only the large picture.
+    if style != Style::AppIcons {
+        let icon = image_view(
             mtm,
-            rect(
-                frame.size.width - padding - BADGE,
-                header_y + (icon_side - BADGE) / 2.0,
-                BADGE,
-                BADGE,
-            ),
-            symbol.as_deref(),
+            rect(padding, header_y, m.icon, m.icon),
+            item.icon.as_deref(),
         );
-        view.addSubview(&badge);
+        view.addSubview(&icon);
+
+        let label = title_label(&item.title, ui, mtm);
+        let title_height = if style == Style::Titles {
+            label.frame().size.height
+        } else {
+            m.text_height
+        };
+        let used = 2.0 * padding + m.icon + m.icon_gap + badge_width(item, m);
+        label.setFrame(rect(
+            padding + m.icon + m.icon_gap,
+            header_y + (m.icon - title_height) / 2.0,
+            (frame.size.width - used).max(0.0),
+            title_height,
+        ));
+        view.addSubview(&label);
     }
 
     let picture = image_view(mtm, rect(0.0, 0.0, 0.0, 0.0), None);
     if style == Style::Titles {
         // No picture: the row is only icon and title.
     } else if let Some(image) = &item.thumbnail {
-        set_picture(&picture, image, fit(item.size, area), area, true);
+        set_picture(&picture, image, fit(item.size, area), area, padding, true);
     } else if let Some(image) = &item.icon {
-        let side = LARGE_ICON.min(area.0).min(area.1);
-        set_picture(&picture, image, (side, side), area, false);
+        let side = if style == Style::AppIcons {
+            thumb_height
+        } else {
+            m.fallback_icon
+        };
+        let side = side.min(area.0).min(area.1);
+        set_picture(&picture, image, (side, side), area, padding, false);
     }
     view.addSubview(&picture);
+
+    // Added last, so it stays above an App Icons picture.
+    if item.badge {
+        let (name, x, y) = if style == Style::AppIcons {
+            ("minus.circle.fill", frame.size.width - m.badge - 4.0, 4.0)
+        } else {
+            let y = header_y + (m.icon - m.badge) / 2.0;
+            ("minus.circle", frame.size.width - padding - m.badge, y)
+        };
+        let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str(name),
+            Some(&NSString::from_str("minimized")),
+        );
+        let badge = image_view(mtm, rect(x, y, m.badge, m.badge), symbol.as_deref());
+        view.addSubview(&badge);
+    }
 
     let state = if item.minimized { ", minimized" } else { "" };
     view.setAccessibilityElement(true);
@@ -650,6 +858,14 @@ mod tests {
 
     const MAX: (f64, f64) = (1300.0, 750.0);
     const WIDE: (f64, f64) = (1600.0, 1000.0);
+
+    fn thumbs() -> Metrics {
+        Metrics::new(Style::Thumbnails, Size::Medium)
+    }
+
+    fn titles() -> Metrics {
+        Metrics::new(Style::Titles, Size::Medium)
+    }
 
     /// No overlap, everything inside the panel, panel inside the maximum.
     fn check(layout: &Layout, max: (f64, f64)) {
@@ -670,17 +886,17 @@ mod tests {
 
     #[test]
     fn one_window() {
-        let result = layout(&[WIDE], MAX, Some(0));
+        let result = layout(&[WIDE], MAX, Some(0), &thumbs());
         check(&result, MAX);
-        assert_eq!(result.thumb_height, THUMB_HEIGHT);
+        assert_eq!(result.thumb_height, 178.0);
         assert_eq!(result.tiles.len(), 1);
-        assert_eq!(result.tiles[0].x, PANEL_PADDING);
-        assert_eq!(result.size.0, result.tiles[0].w + 2.0 * PANEL_PADDING);
+        assert_eq!(result.tiles[0].x, 28.0);
+        assert_eq!(result.size.0, result.tiles[0].w + 2.0 * 28.0);
     }
 
     #[test]
     fn wraps_into_two_centered_rows() {
-        let result = layout(&[WIDE; 5], MAX, Some(0));
+        let result = layout(&[WIDE; 5], MAX, Some(0), &thumbs());
         check(&result, MAX);
         assert_eq!(result.tiles.len(), 5);
         let second: Vec<_> = result
@@ -695,56 +911,151 @@ mod tests {
 
     #[test]
     fn many_windows_shrink_then_page() {
-        let shrunk = layout(&[WIDE; 14], MAX, Some(0));
+        let shrunk = layout(&[WIDE; 14], MAX, Some(0), &thumbs());
         check(&shrunk, MAX);
-        assert!(shrunk.thumb_height < THUMB_HEIGHT);
+        assert!(shrunk.thumb_height < 178.0);
         assert_eq!(shrunk.tiles.len(), 14);
 
-        let paged = layout(&[WIDE; 100], MAX, Some(99));
+        let paged = layout(&[WIDE; 100], MAX, Some(99), &thumbs());
         check(&paged, MAX);
-        assert_eq!(paged.thumb_height, MIN_THUMB_HEIGHT);
+        assert_eq!(paged.thumb_height, 60.0);
         assert!(paged.first > 0 && paged.first + paged.tiles.len() == 100);
-        assert_eq!(layout(&[WIDE; 100], MAX, Some(0)).first, 0);
+        assert_eq!(layout(&[WIDE; 100], MAX, Some(0), &thumbs()).first, 0);
     }
 
     #[test]
     fn extreme_and_zero_sizes() {
         let sizes = [(10_000.0, 10.0), (10.0, 10_000.0), (0.0, 0.0)];
-        let result = layout(&sizes, MAX, None);
+        let result = layout(&sizes, MAX, None, &thumbs());
         check(&result, MAX);
         let widths: Vec<_> = result.tiles.iter().map(|tile| tile.w).collect();
-        assert_eq!(widths[0], MAX_THUMB_WIDTH + 2.0 * TILE_PADDING);
-        assert_eq!(widths[1], MIN_THUMB_WIDTH + 2.0 * TILE_PADDING);
-        assert!((widths[2] - (THUMB_HEIGHT * 1.6 + 2.0 * TILE_PADDING)).abs() < 0.001);
-        check(&layout(&sizes, (200.0, 750.0), None), (200.0, 750.0));
+        assert_eq!(widths[0], 320.0 + 2.0 * 12.0);
+        assert_eq!(widths[1], 120.0 + 2.0 * 12.0);
+        assert!((widths[2] - (178.0 * 1.6 + 2.0 * 12.0)).abs() < 0.001);
+        check(
+            &layout(&sizes, (200.0, 750.0), None, &thumbs()),
+            (200.0, 750.0),
+        );
     }
 
     #[test]
     fn title_rows() {
-        let one = title_layout(1, 400.0, MAX, Some(0));
+        let one = title_layout(1, 400.0, MAX, Some(0), &titles());
         check(&one, MAX);
         assert_eq!(one.tiles.len(), 1);
-        assert_eq!(one.size, (416.0, ROW_HEIGHT + 2.0 * LIST_PADDING));
+        assert_eq!(one.size, (416.0, 42.0 + 2.0 * 8.0));
 
-        assert_eq!(title_layout(3, 10.0, MAX, None).size.0, MIN_LIST_WIDTH);
-        assert_eq!(title_layout(3, 5000.0, MAX, None).size.0, MAX_LIST_WIDTH);
-        assert_eq!(title_layout(3, 5000.0, (200.0, 750.0), None).size.0, 200.0);
+        assert_eq!(title_layout(3, 10.0, MAX, None, &titles()).size.0, 320.0);
+        assert_eq!(title_layout(3, 5000.0, MAX, None, &titles()).size.0, 640.0);
+        assert_eq!(
+            title_layout(3, 5000.0, (200.0, 750.0), None, &titles())
+                .size
+                .0,
+            200.0
+        );
 
         // 17 rows fit in 750 points.
-        let paged = title_layout(40, 400.0, MAX, Some(39));
+        let paged = title_layout(40, 400.0, MAX, Some(39), &titles());
         check(&paged, MAX);
         assert_eq!((paged.first, paged.tiles.len()), (34, 6));
-        let first = title_layout(40, 400.0, MAX, Some(16));
+        let first = title_layout(40, 400.0, MAX, Some(16), &titles());
         assert_eq!((first.first, first.tiles.len()), (0, 17));
-        assert_eq!(title_layout(40, 400.0, MAX, Some(17)).first, 17);
+        assert_eq!(title_layout(40, 400.0, MAX, Some(17), &titles()).first, 17);
     }
 
     #[test]
-    fn unknown_style_is_thumbnails() {
+    fn defaults_and_unknown_values() {
+        for stored in [None, Some("grid"), Some("")] {
+            assert_eq!(Style::from_name(stored), Style::Thumbnails);
+            assert_eq!(Size::from_name(stored), Size::Medium);
+            assert_eq!(Theme::from_name(stored), Theme::ByStyle);
+            assert_eq!(TitleText::from_name(stored), TitleText::Window);
+            assert_eq!(Truncation::from_name(stored), Truncation::End);
+        }
         assert_eq!(Style::from_name(Some("Titles")), Style::Titles);
-        assert_eq!(Style::from_name(Some("Thumbnails")), Style::Thumbnails);
-        assert_eq!(Style::from_name(Some("grid")), Style::Thumbnails);
-        assert_eq!(Style::from_name(None), Style::Thumbnails);
+        assert_eq!(Style::from_name(Some("App Icons")), Style::AppIcons);
+        assert_eq!(Theme::ByStyle.dark(Style::Thumbnails), Some(false));
+        assert_eq!(Theme::ByStyle.dark(Style::Titles), Some(true));
+        assert_eq!(Theme::ByStyle.dark(Style::AppIcons), None);
+    }
+
+    #[test]
+    fn medium_metrics_are_the_original_numbers() {
+        let m = thumbs();
+        assert_eq!(
+            [
+                m.padding,
+                m.panel_radius,
+                m.radius,
+                m.border,
+                m.tile_padding
+            ],
+            [28.0, 36.0, 16.0, 3.0, 12.0]
+        );
+        assert_eq!(
+            [m.icon, m.icon_gap, m.header, m.image, m.min_image],
+            [28.0, 6.0, 36.0, 178.0, 60.0]
+        );
+        assert_eq!(
+            [m.min_width, m.max_width, m.fallback_icon, m.font],
+            [120.0, 320.0, 96.0, 17.0]
+        );
+        assert_eq!(
+            [m.text_height, m.badge, m.footer, m.min_panel],
+            [22.0, 18.0, 0.0, 0.0]
+        );
+        let m = titles();
+        assert_eq!(
+            [
+                m.padding,
+                m.panel_radius,
+                m.radius,
+                m.border,
+                m.tile_padding
+            ],
+            [8.0, 16.0, 6.0, 2.0, 10.0]
+        );
+        assert_eq!([m.row, m.icon, m.icon_gap], [42.0, 26.0, 10.0]);
+        assert_eq!(
+            [m.min_width, m.max_width, m.font, m.badge],
+            [320.0, 640.0, 18.0, 18.0]
+        );
+    }
+
+    #[test]
+    fn every_style_and_size_fits() {
+        for &style in Style::ALL {
+            for &size in Size::ALL {
+                let m = Metrics::new(style, size);
+                for count in [1, 6, 40] {
+                    for selected in [0, count - 1] {
+                        let chosen = Some(selected);
+                        let result = match style {
+                            Style::Titles => title_layout(count, 500.0, MAX, chosen, &m),
+                            Style::Thumbnails => layout(&vec![WIDE; count], MAX, chosen, &m),
+                            Style::AppIcons => layout(&vec![(1.0, 1.0); count], MAX, chosen, &m),
+                        };
+                        check(&result, MAX);
+                        let shown = result.first..result.first + result.tiles.len();
+                        assert!(shown.contains(&selected));
+                        // Nothing covers the name strip.
+                        for tile in &result.tiles {
+                            assert!(tile.y + tile.h <= result.size.1 - m.footer);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn title_modes() {
+        assert_eq!(title_text("App", "Doc", TitleText::Window), "Doc");
+        assert_eq!(title_text("App", "Doc", TitleText::App), "App");
+        assert_eq!(title_text("App", "Doc", TitleText::Both), "App - Doc");
+        for &mode in TitleText::ALL {
+            assert_eq!(title_text("App", "", mode), "App");
+        }
     }
 
     #[test]

@@ -16,15 +16,25 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
 - Other-Space windows are ordered by recent use: the in-memory list (64 IDs) records the frontmost current-Space
   window on open and the chosen window on commit; unknown windows go last. Switches made outside rustab are not seen.
 - Opening the app again while it runs (Finder, Spotlight, `open`) shows the menu bar menu at the pointer.
-- Menu bar item: status line, style choice, "เปิดเองตอน login" (off until clicked), Report Bug, Quit.
+- Menu bar item: status line, style choice, "ตั้งค่า…", "เปิดเองตอน login" (off until clicked), Report Bug, Quit.
   Status is read each time the menu opens: working, missing Accessibility, or ⌘Tab not working; a missing
   Screen Recording grant is appended to the working text.
 - Empty list: do nothing. One entry: select it.
-- Two styles, chosen in the menu bar and stored in NSUserDefaults (`style`). Default and unknown values: Thumbnails.
-  A change applies from the next open.
-  - Thumbnails: light grid of window tiles with images.
-  - Titles: dark vertical list, one row per window (app icon, title, minimized badge). Width follows the longest
-    title within 320-640 pt; longer lists show fixed pages of rows. No window images are captured.
+- Options are stored in NSUserDefaults and read when the switcher opens, so changes apply from the next open.
+  A missing or unknown value means the default (listed first).
+  - `style`: `Thumbnails`, `App Icons`, `Titles` (also quick choices in the menu).
+  - `size`: `medium`, `small` (x0.8), `large` (x1.25).
+  - `theme`: `style` (Thumbnails light, Titles dark, App Icons follows the system), `system`, `light`, `dark`.
+  - `titleText`: `window` (app name when empty), `app`, `both` ("app - title", app name when empty).
+  - `truncation`: `end`, `middle`, `start`.
+  - `statusIcons` (bool, default true): off hides the minimized badge and its space.
+- Styles:
+  - Thumbnails: grid of window tiles with images.
+  - App Icons: grid of large app icons with the selected window's name under it. No window images are captured.
+  - Titles: vertical list, one row per window (app icon, title, minimized badge). Width follows the longest
+    title within 320-640 pt (scaled by size); longer lists show fixed pages of rows. No window images are captured.
+- Settings window: one non-resizable panel, created on first use and reused, closed with its button or Esc.
+  Heading "หน้าตา" with the options above; it shows the stored values each time it opens and follows the menu.
 
 ## Architecture
 - `src/hotkey.rs`: active CGEventTap (session tap, head insert, default option) for keyDown, keyUp and flagsChanged on
@@ -41,16 +51,18 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
   Other Spaces: a second CG snapshot (all windows) gives layer 0 windows of regular apps that are off screen, have
   a non-empty kCGWindowName (needs Screen Recording; drops full-screen toolbar strips) and a non-empty private
   `SLSCopySpacesForWindows` mask 6 result. Any other window that is neither on screen nor minimized is dropped.
-  Empty title: fall back to the app name.
+  Titles are kept as reported (possibly empty); the panel falls back to the app name.
   Focus: AXMinimized=false if needed, AXRaise, AXMain=true, then AXFrontmost=true on the app element.
   Focus on another Space: `NSRunningApplication` activate first (only this moves the screen to the Space), `GetProcessForPID`, private `_SLPSSetFrontProcessWithOptions(psn, id, 0x200)`, then two
   `SLPSPostEventRecordTo` make-key records. SkyLight is linked through `build.rs`.
-- `src/panel.rs`: non-activating NSPanel with a grid of window tiles or a list of title rows.
+- `src/panel.rs`: non-activating NSPanel with a grid of tiles or a list of title rows; every number that depends
+  on style and size comes from one `Metrics` value.
 - `src/capture.rs`: one-shot ScreenCaptureKit thumbnails, captured only while the switcher is open in the
   Thumbnails style. Images stay in memory, are dropped on close, and are never written to disk. Without Screen Recording, tiles show app icons.
+- `src/settings.rs`: the stored options and the Settings window.
 - `src/main.rs`: NSApplication accessory policy, Accessibility prompt, command dispatch, menu bar
-  (template image assets/menubar.png, status line, Thumbnails, Titles, login item through SMAppService, Report Bug,
-  Quit) and the stored style. A login item awaiting approval opens System Settings' Login Items on click.
+  (template image assets/menubar.png, status line, styles, Settings, login item through SMAppService, Report Bug,
+  Quit). A login item awaiting approval opens System Settings' Login Items on click.
 
 ## Rules
 - Read binding signatures in ~/.cargo/registry/src/*/objc2-*-0.3.2/src/generated before using them. Do not guess.

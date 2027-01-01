@@ -54,7 +54,9 @@ const USER_GENERATED: u32 = 0x200;
 pub struct Window {
     pub id: u32,
     pub pid: i32,
+    /// May be empty.
     pub title: String,
+    pub app_name: String,
     pub minimized: bool,
     pub other_space: bool,
     /// Points; zero when unknown.
@@ -86,7 +88,7 @@ pub fn list() -> Vec<Window> {
         })
         .collect();
 
-    let pids: HashSet<i32> = apps.iter().map(|(pid, _)| *pid).collect();
+    let names: HashMap<i32, String> = apps.iter().cloned().collect();
 
     let mut entries = Vec::new();
     thread::scope(|scope| {
@@ -111,8 +113,10 @@ pub fn list() -> Vec<Window> {
     let mut sequence: Vec<(u32, i32)> = on_screen.iter().map(|w| (w.id, w.pid)).collect();
     for candidate in &all {
         let app_pid = candidate.pid;
-        if !pids.contains(&app_pid) || showing.contains(&candidate.id) || candidate.title.is_empty()
-        {
+        let Some(app_name) = names.get(&app_pid) else {
+            continue;
+        };
+        if showing.contains(&candidate.id) || candidate.title.is_empty() {
             continue;
         }
         let known = entries.iter().position(|entry| entry.0 == candidate.id);
@@ -131,6 +135,7 @@ pub fn list() -> Vec<Window> {
                     id: candidate.id,
                     pid: app_pid,
                     title: candidate.title.clone(),
+                    app_name: app_name.clone(),
                     minimized: false,
                     other_space: true,
                     size: (0.0, 0.0),
@@ -274,9 +279,7 @@ fn query_app(pid: i32, app_name: &str) -> Vec<Window> {
         let Some(id) = window_id(&element) else {
             continue;
         };
-        let title = attribute_string(&element, "AXTitle")
-            .filter(|title| !title.is_empty())
-            .unwrap_or_else(|| app_name.to_string());
+        let title = attribute_string(&element, "AXTitle").unwrap_or_default();
         let minimized = attribute_bool(&element, "AXMinimized").unwrap_or(false);
         let size = if minimized {
             ax_size(&element).unwrap_or_default()
@@ -287,6 +290,7 @@ fn query_app(pid: i32, app_name: &str) -> Vec<Window> {
             id,
             pid,
             title,
+            app_name: app_name.to_string(),
             minimized,
             other_space: false,
             size,
