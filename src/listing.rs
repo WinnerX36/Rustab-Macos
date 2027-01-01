@@ -13,6 +13,7 @@ choice!(Apps, All,
 choice!(Spaces, All,
     All = "all", "ทุก Space";
     Showing = "showing", "เฉพาะ Space ที่เห็นอยู่";
+    Hidden = "hidden", "เฉพาะ Space ที่ไม่ได้แสดง";
 );
 choice!(Screens, All,
     All = "all", "ทุกจอ";
@@ -36,6 +37,11 @@ choice!(Windowless, Hide,
     Hide = "hide", "ไม่แสดง";
     End = "end", "ไว้ท้ายสุด";
 );
+choice!(MovePointer, Never,
+    Never = "never", "ไม่ย้าย";
+    Always = "always", "ย้ายทุกครั้ง";
+    OtherScreen = "otherscreen", "เมื่ออยู่คนละจอ";
+);
 choice!(Order, Recent,
     Recent = "recent", "ใช้ล่าสุด";
     Newest = "newest", "หน้าต่างใหม่สุด";
@@ -54,7 +60,7 @@ pub(crate) struct Rules {
     pub(crate) windowless: Windowless,
     pub(crate) order: Order,
     pub(crate) one_per_app: bool,
-    /// One rule per line: `bundle.id` or `bundle.id | title text`.
+    /// One rule per line: `bundle.id`, or `bundle.id |` with title text, `!text` or `nowindow`.
     pub(crate) exceptions: String,
 }
 
@@ -155,11 +161,32 @@ pub(crate) fn on_other_screen(
     screens: &[(f64, f64, f64, f64)],
     target: (f64, f64, f64, f64),
 ) -> bool {
-    let y = primary_height - y;
-    let holds = |&(left, bottom, width, height): &(f64, f64, f64, f64)| {
-        x >= left && x < left + width && y >= bottom && y < bottom + height
-    };
-    !holds(&target) && screens.iter().any(holds)
+    let point = (x, primary_height - y);
+    !holds(target, point) && screens.iter().any(|&screen| holds(screen, point))
+}
+
+fn holds((left, bottom, width, height): (f64, f64, f64, f64), (x, y): (f64, f64)) -> bool {
+    // Bottom-left origin here, so the top edge belongs to the screen: a pointer can rest on it.
+    x >= left && x < left + width && y > bottom && y <= bottom + height
+}
+
+/// Whether the pointer goes to the chosen window. `center` and `pointer` are CoreGraphics
+/// coordinates, `screens` as in `on_other_screen`.
+pub(crate) fn moves_pointer(
+    to: MovePointer,
+    center: (f64, f64),
+    pointer: (f64, f64),
+    primary_height: f64,
+    screens: &[(f64, f64, f64, f64)],
+) -> bool {
+    match to {
+        MovePointer::Never => false,
+        MovePointer::Always => true,
+        MovePointer::OtherScreen => screens
+            .iter()
+            .find(|&&screen| holds(screen, (pointer.0, primary_height - pointer.1)))
+            .is_some_and(|&screen| on_other_screen(center, primary_height, screens, screen)),
+    }
 }
 
 /// The entries to show, as indices into `list` in display order, and the selected position.
@@ -181,11 +208,22 @@ pub(crate) fn arrange(
         };
         let excepted = exceptions.iter().any(|(id, part)| {
             *id == w.bundle_id
-                && part
-                    .as_ref()
-                    .is_none_or(|part| w.id != 0 && w.title.to_lowercase().contains(part.as_str()))
+                && part.as_deref().is_none_or(|part| {
+                    if part == "nowindow" {
+                        return w.id == 0;
+                    }
+                    let (wanted, text) = match part.strip_prefix('!') {
+                        Some(text) => (false, text.trim_start()),
+                        None => (true, part),
+                    };
+                    // A bare `!` is unfinished: every title contains nothing.
+                    w.id != 0 && w.title.to_lowercase().contains(text) == wanted && !text.is_empty()
+                })
         });
+        // Minimized, hidden-app and windowless entries follow their own rules, not this one.
+        let showing = !(w.away || w.minimized || w.hidden || w.id == 0);
         let filtered = (rules.spaces == Spaces::Showing && w.away)
+            || (rules.spaces == Spaces::Hidden && showing)
             || (rules.screens == Screens::Current && w.other_screen)
             || (rules.minimized == Minimized::Hide && w.minimized)
             || (rules.full_screen == FullScreen::Hide && w.full_screen);
@@ -524,6 +562,58 @@ mod tests {
         assert!(!other((10.0, 10.0)));
         assert!(other((10.0, -10.0)));
         assert!(!other((5000.0, 10.0)));
+    }
+
+    #[test]
+    fn negated_and_windowless_exceptions() {
+        let list = [
+            window(1, 1, "a", "Work notes"),
+            window(2, 1, "a", "other"),
+            window(3, 1, "a", ""),
+            window(4, 1, "a", "has NoWindow in it"),
+            window(0, 1, "a", ""),
+        ];
+        let shown = |text: &str| {
+            let rules = Rules {
+                exceptions: text.into(),
+                ..Rules::default()
+            };
+            run(&list, &rules, true).0
+        };
+        assert_eq!(shown("id.a | !work"), [1, 0]);
+        assert_eq!(shown("id.a | ! WORK "), [1, 0]);
+        assert_eq!(shown("id.a | !"), [1, 2, 3, 4, 0]);
+        assert_eq!(shown("id.a | NoWindow"), [1, 2, 3, 4]);
+        assert_eq!(shown("id.a | owindow"), [1, 2, 3, 0]);
+    }
+
+    #[test]
+    fn hidden_spaces_only() {
+        let rules = Rules {
+            spaces: Spaces::Hidden,
+            ..Rules::default()
+        };
+        assert!(rules.needs().spaces);
+        assert_eq!(ids(rules), [50, 40, 60, 70, 0]);
+    }
+
+    #[test]
+    fn where_the_pointer_goes() {
+        // A second screen above the 1000 x 800 primary one.
+        let screens = [(0.0, 0.0, 1000.0, 800.0), (0.0, 800.0, 1000.0, 600.0)];
+        let moves = |to, center| moves_pointer(to, center, (10.0, 10.0), 800.0, &screens);
+        assert!(!moves(MovePointer::Never, (10.0, -10.0)));
+        assert!(moves(MovePointer::Always, (10.0, 10.0)));
+        assert!(!moves(MovePointer::OtherScreen, (500.0, 500.0)));
+        assert!(moves(MovePointer::OtherScreen, (10.0, -10.0)));
+        assert!(!moves(MovePointer::OtherScreen, (5000.0, 10.0)));
+        let top = |center| {
+            let to = MovePointer::OtherScreen;
+            moves_pointer(to, center, (10.0, 0.0), 800.0, &screens)
+        };
+        assert!(!top((500.0, 500.0)));
+        assert!(top((10.0, -10.0)));
+        assert_eq!(MovePointer::from_name(None), MovePointer::Never);
     }
 
     #[test]

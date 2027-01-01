@@ -75,6 +75,95 @@ impl Shortcut {
     }
 }
 
+/// (stored name, shown) of the keys of the open switcher, in the order of `Bindings`.
+pub(crate) const ACTIONS: [(&str, &str); 9] = [
+    ("next", "ถัดไป"),
+    ("previous", "ก่อนหน้า"),
+    ("close", "ปิดหน้าต่าง"),
+    ("minimize", "ย่อหน้าต่าง"),
+    ("fullscreen", "เต็มจอ"),
+    ("quit", "ออกจากแอป"),
+    ("hide", "ซ่อนแอป"),
+    ("cancel", "ยกเลิก"),
+    ("search", "ค้นหา"),
+];
+
+/// One optional key per action, Shift being the only modifier.
+pub(crate) type Bindings = [Option<Shortcut>; 9];
+
+const fn plain(key: u16) -> Option<Shortcut> {
+    let hold = Modifiers {
+        command: false,
+        option: false,
+        control: false,
+        shift: false,
+    };
+    Some(Shortcut { hold, key })
+}
+
+/// Next and previous have no extra key, and cancel none besides Esc.
+pub(crate) const DEFAULT_KEYS: Bindings = [
+    None,
+    None,
+    plain(13),
+    plain(46),
+    plain(3),
+    plain(12),
+    plain(4),
+    None,
+    plain(1),
+];
+
+/// Esc, Backspace, Return and Space keep their own meaning.
+pub(crate) fn bindable(key: Shortcut) -> bool {
+    let hold = key.hold;
+    !(hold.command || hold.option || hold.control || matches!(key.key, 53 | 51 | 36 | 49))
+}
+
+/// Sets the key of one action; whichever other action had it is left with none.
+pub(crate) fn assign(keys: &mut Bindings, action: usize, key: Option<Shortcut>) {
+    for other in keys.iter_mut().filter(|other| **other == key) {
+        *other = None;
+    }
+    keys[action] = key;
+}
+
+/// Reads "close=13,quit=shift+12,hide=": empty is no key; a missing or unusable part is the
+/// default, unless a stored part has taken that key.
+pub(crate) fn bindings_from_text(text: &str) -> Bindings {
+    let mut keys: Bindings = [None; 9];
+    let mut stored = [false; 9];
+    for (name, value) in text.split(',').filter_map(|part| part.split_once('=')) {
+        let Some(action) = ACTIONS.iter().position(|&(other, _)| other == name) else {
+            continue;
+        };
+        let key = match value.parse() {
+            Ok(key) => plain(key).filter(|key| key.key < 256),
+            Err(_) => Shortcut::from_text(value),
+        };
+        let key = key.filter(|&key| bindable(key));
+        if key.is_some() || value.is_empty() {
+            assign(&mut keys, action, key);
+            stored[action] = true;
+        }
+    }
+    for (action, default) in DEFAULT_KEYS.into_iter().enumerate() {
+        if !stored[action] && !keys.contains(&default) {
+            keys[action] = default;
+        }
+    }
+    keys
+}
+
+pub(crate) fn bindings_text(keys: &Bindings) -> String {
+    let part = |(&(name, _), key): (&(&str, &str), &Option<Shortcut>)| {
+        let value = key.map_or_else(String::new, Shortcut::to_text);
+        format!("{name}={value}")
+    };
+    let parts: Vec<String> = ACTIONS.iter().zip(keys).map(part).collect();
+    parts.join(",")
+}
+
 fn symbols(hold: Modifiers) -> String {
     [
         (hold.control, '⌃'),
@@ -183,6 +272,42 @@ fn typed(key: u16) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_keys_parse_and_store() {
+        let key = |text| Shortcut::from_text(text);
+        assert_eq!(bindings_from_text(""), DEFAULT_KEYS);
+        for bad in [
+            "junk",
+            "close",
+            "close=x",
+            "close=256",
+            "close=53",
+            "close=51",
+            "close=36",
+            "close=command+13",
+            "nothing=13",
+        ] {
+            assert_eq!(bindings_from_text(bad), DEFAULT_KEYS, "{bad}");
+        }
+        let keys = bindings_from_text("close=shift+12,search=,next=50");
+        assert_eq!(keys[2], key("shift+12"));
+        assert_eq!(keys[5], plain(12));
+        assert_eq!((keys[8], keys[0]), (None, plain(50)));
+        assert_eq!(bindings_from_text(&bindings_text(&keys)), keys);
+        assert_eq!(
+            bindings_from_text(&bindings_text(&DEFAULT_KEYS)),
+            DEFAULT_KEYS
+        );
+        // One key, one action: a stored part beats a default, and the later of two stored parts.
+        let keys = bindings_from_text("minimize=13");
+        assert_eq!((keys[2], keys[3]), (None, plain(13)));
+        let keys = bindings_from_text("close=0,quit=0");
+        assert_eq!((keys[2], keys[5]), (None, plain(0)));
+        let mut keys = DEFAULT_KEYS;
+        assign(&mut keys, 6, plain(13));
+        assert_eq!((keys[2], keys[6]), (None, plain(13)));
+    }
 
     // Must not reach `label`: Text Input Sources abort off the main thread.
     #[test]

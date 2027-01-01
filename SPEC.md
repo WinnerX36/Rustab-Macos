@@ -13,13 +13,23 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
   means the release was missed: cancel; the key passes through. With stay open, keys work without the modifiers
   after release. A chord with an extra Command, Option or Control does not open the switcher.
 - Keys while open: arrows (on) and H J K L (off) move by the tile layout, up/down between rows (Titles: by row),
-  wrapping. W close, M minimize, F full screen, Q quit app, H hide app (on; with vim on, H moves). The switcher
+  wrapping. W close, M minimize, F full screen, Q quit app, H hide app (on; with vim on, H moves); these can be
+  rebound, see Rebound keys. The switcher
   stays open and an entry leaves only when its window or app is really gone; closes when none is left. Window
   actions need the AX element with that window ID, else a beep (often a window on another Space). Quit is
   `terminate()` only, never Finder; nothing acts on rustab itself. An extra modifier other than Shift (Control-Command-Q) is not an
   action. Releasing right after M, H or Q on the same entry only closes the switcher, so it does not undo them.
   The tile buttons (see Mouse) do the same for their own entry.
-- Search: S while open (`searchKey`, with no extra modifier besides Shift), or releasing the modifiers of a set
+- Rebound keys (`sessionKeys`): next, previous, close, minimize, full screen, quit, hide, cancel and search each
+  take one key, with or without Shift, or none. Next and previous are extra keys (default none) besides the set's
+  own chord, and repeat as Tab does; cancel is a key besides Esc, which always cancels. Esc, Backspace, Return and
+  Space cannot be bound. `actionKeys` switches close to hide (and Return, Space) and `searchKey` switches search; a
+  switched-off action takes no key. All need the held modifiers as before. A Shift binding needs Shift; a key
+  without one works with or without Shift (in a set that holds Shift, the binding without wins). One key has one action: the newly recorded one wins and the other has none.
+  - Precedence: the set's own key, Esc, bound actions, Return and Space, vim, arrows. The exception: an action still
+    on its default key yields to vim (H moves left rather than hides); moved there by the user, it wins.
+  - In search they do nothing: letters are text.
+- Search: the search key (default S) while open (`searchKey`, with no extra modifier besides Shift), or releasing the modifiers of a set
   whose release action is search (Return or Space before the release still switches). The switcher stays open and
   gets a text field; the panel takes the keyboard without activating rustab, and the event tap passes keys through
   so input methods work (until the field has the keyboard they are swallowed). The delay ends at once.
@@ -54,7 +64,8 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
   Screen Recording grant is appended to the working text.
 - Which windows are listed (`src/listing.rs`; same storage and read rules; default first):
   - `apps`: `all`, `active` (frontmost app at open), `others`.
-  - `spaces`: `all`, `showing`. `screens`: `all`, `current` (the switcher's screen; a window belongs to the screen
+  - `spaces`: `all`, `showing`, `hidden` (only windows not on a showing Space; minimized, hidden-app and windowless
+    entries stay and follow their own settings). `screens`: `all`, `current` (the switcher's screen; a window belongs to the screen
     holding its center; unknown is kept).
   - `minimized`: `end`, `normal`, `hide`.
   - `hiddenApps`: `hide`, `end`, `normal`. `hide` collects nothing extra, so minimized (and other-Space) windows
@@ -68,8 +79,10 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
   - `order`: `recent`, `newest` (window ID), `alphabetical` (app, title), `space` (Mission Control order). The
     "at the end" groups (minimized, hidden, windowless, in that order) stay last.
   - `onePerApp` (bool, default false): keeps each app's most recently used window.
-  - `exceptions` (string): one rule per line, `bundle.id` or `bundle.id | text in title` (any case). Blank lines
-    and rules with no text after `|` are ignored.
+  - `exceptions` (string): one rule per line, `bundle.id`, `bundle.id | text in title`, `bundle.id | !text` (hides
+    windows whose title does not contain the text, untitled ones included) or `bundle.id | nowindow` (hides only the
+    windowless entry). Any case. Blank lines and rules with no text after `|` or `!` are ignored. The text
+    `nowindow` alone is always the keyword and a leading `!` always negates; there is no escape.
 - Selection: the previous window is picked from the filtered list in recent-use order, then found again in the
   chosen order. When the front window is filtered out, the first entry is picked; it is still recorded as
   recently used. Opening with Shift selects the last entry shown.
@@ -106,6 +119,13 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
     (48 is the Tab key code; `switch`, `stay` or `search`; an empty filter follows the general setting). Unusable and
     repeated lines are dropped; with none left, ⌘Tab.
   - `preview` (false), `previewFade` (true): bools, see Preview.
+  - `movePointer`: `never`, `always`, `otherscreen` (only when the chosen window's center is on another screen than
+    the pointer). After a switch that reports no error the pointer is warped to the window's center (AX frame read
+    then, else the CoreGraphics one from the list). Skipped for windowless entries and unknown frames.
+  - `sessionKeys` (string): `name=value` parts joined by commas, e.g. `close=13,hide=shift+4,search=`; names `next`,
+    `previous`, `close`, `minimize`, `fullscreen`, `quit`, `hide`, `cancel`, `search`; a value is a key code,
+    `shift+` code, or empty (no key). A missing or unusable part is the default, unless another part took that key;
+    of two parts on one key the later wins.
   - `arrows` (true), `vim` (false), `actionKeys` (true), `searchKey` (true), `mouseHover` (false), `mouseClick` (true): bools.
   - `disabledApps` (string, empty): one rule per line, `bundle.id` or `bundle.id | fullscreen`.
 - Styles:
@@ -114,7 +134,8 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
   - Titles: vertical list, one row per window (app icon, title, minimized badge). Width follows the longest
     title within 320-640 pt (scaled by size); longer lists show fixed pages of rows. No window images are captured.
 - Settings window: one non-resizable panel, created on first use and reused, closed with its button or Esc.
-  Tabs "หน้าตา" (appearance, status icons, badges, tile buttons), "หน้าต่าง" (which windows), "ปุ่ม" (shortcuts, keys, mouse, disabled apps) and "การแสดง" (screen, delay, fade, preview); it shows the stored values each time it opens and
+  Tabs "หน้าตา" (appearance, status icons, badges, tile buttons), "หน้าต่าง" (which windows), "ปุ่ม" (shortcuts, key groups, mouse, disabled apps), "ปุ่มในหน้าต่างเลือก" (one button per rebindable action: press it, then a
+  key; Esc ends, Backspace clears) and "การแสดง" (screen, delay, pointer, fade, preview); it shows the stored values each time it opens and
   follows the menu. Recording a shortcut ends with Esc, a tab or set change, or the window losing focus. The text lists are saved on every change; "เพิ่มแอป…" appends the bundle IDs of apps chosen
   from /Applications (system apps included). In the text view Tab leaves the field and Esc closes the window. A main menu with an Edit
   menu (never drawn) provides the editing shortcuts.

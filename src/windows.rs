@@ -617,6 +617,20 @@ fn open_app(pid: i32) -> Result<(), (&'static str, i32)> {
     Ok(())
 }
 
+/// The window's center in CoreGraphics coordinates, read again where AX allows: a window that
+/// was minimized or changed since the list was made has its frame now.
+pub fn center(window: &Window) -> Option<(f64, f64)> {
+    if window.id == 0 {
+        return None;
+    }
+    let fresh = window.element.as_ref().and_then(|element| {
+        let (x, y) = ax_position(element)?;
+        let (width, height) = ax_size(element)?;
+        Some((x + width / 2.0, y + height / 2.0))
+    });
+    fresh.or(window.info.center)
+}
+
 pub fn focus(window: &Window) -> Result<(), (&'static str, i32)> {
     if window.id == 0 {
         return open_app(window.pid);

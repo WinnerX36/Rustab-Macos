@@ -10,7 +10,7 @@ use objc2_core_graphics::{
     CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
 
-use crate::keys::{Modifiers, Shortcut};
+use crate::keys::{Bindings, DEFAULT_KEYS, Modifiers, Shortcut};
 
 const KEY_TAB: u16 = 48;
 const KEY_ESCAPE: i64 = 53;
@@ -71,9 +71,12 @@ pub(crate) struct Config {
     pub(crate) sets: [Option<Set>; 9],
     pub(crate) arrows: bool,
     pub(crate) vim: bool,
-    /// W, M, F, Q, H, Return and Space. Esc always works, as do Return and Space with `Release::Stay`.
+    /// Rebindable keys, as in `keys::ACTIONS`.
+    pub(crate) keys: Bindings,
+    /// Close, minimize, full screen, quit, hide, Return and Space. Esc always works, as do Return
+    /// and Space with `Release::Stay`.
     pub(crate) actions: bool,
-    /// S starts search.
+    /// The search key starts search.
     pub(crate) search: bool,
 }
 
@@ -98,6 +101,7 @@ impl Config {
             vim: false,
             actions: false,
             search: false,
+            keys: DEFAULT_KEYS,
         }
     };
 }
@@ -319,8 +323,13 @@ fn decide(
             return outcome(swallow, cancel);
         }
         // Only navigation repeats: a held W must not close window after window.
+        let mut config = state.config;
+        // In search only the set's chord and the field's keys act.
+        if searching {
+            config.keys = [None; 9];
+        }
         let command = state.session.and_then(|set| {
-            session_command(&state.config, set, key, modifiers).filter(|command| {
+            session_command(&config, set, key, modifiers).filter(|command| {
                 matches!(
                     command,
                     Command::Next
@@ -426,6 +435,19 @@ fn decide(
     outcome(true, Some(open))
 }
 
+/// In the order of `keys::ACTIONS`.
+const COMMANDS: [Command; 9] = [
+    Command::Next,
+    Command::Prev,
+    Command::Close,
+    Command::Minimize,
+    Command::FullScreen,
+    Command::Quit,
+    Command::Hide,
+    Command::Cancel,
+    Command::Search,
+];
+
 /// What a key means while the switcher is open.
 fn session_command(config: &Config, set: Set, key: u16, modifiers: Modifiers) -> Option<Command> {
     if key == set.shortcut.key {
@@ -442,10 +464,36 @@ fn session_command(config: &Config, set: Set, key: u16, modifiers: Modifiers) ->
         shift: false,
         ..modifiers
     });
-    let actions = config.actions && held;
+    if i64::from(key) == KEY_ESCAPE {
+        return Some(Command::Cancel);
+    }
+    // A key still on its default yields to vim, so H moves rather than hides.
+    let vim = config.vim && matches!(key, 4 | 37 | 38 | 40);
+    let bound = |shift| {
+        let pressed = Some(Shortcut {
+            hold: Modifiers {
+                shift,
+                ..Modifiers::default()
+            },
+            key,
+        });
+        COMMANDS.iter().enumerate().find_map(|(at, &command)| {
+            let on = match command {
+                Command::Next | Command::Prev | Command::Cancel => true,
+                Command::Search => config.search,
+                _ => config.actions,
+            };
+            let yields = vim && config.keys[at] == DEFAULT_KEYS[at];
+            (on && !yields && config.keys[at] == pressed).then_some(command)
+        })
+    };
+    // Shift beyond the set's own picks the Shift binding. Else the key alone counts, and the other
+    // way round for a set that holds Shift, whose Shift is always down.
+    let shift = modifiers.shift && !set.shortcut.hold.shift;
+    if held && let Some(command) = bound(shift).or_else(|| bound(modifiers.shift != shift)) {
+        return Some(command);
+    }
     Some(match i64::from(key) {
-        KEY_ESCAPE => Command::Cancel,
-        1 if config.search && held => Command::Search,
         KEY_RETURN | KEY_SPACE if commits => Command::Commit,
         4 if config.vim => Command::Left,
         38 if config.vim => Command::Down,
@@ -455,11 +503,6 @@ fn session_command(config: &Config, set: Set, key: u16, modifiers: Modifiers) ->
         124 if config.arrows => Command::Right,
         125 if config.arrows => Command::Down,
         126 if config.arrows => Command::Up,
-        13 if actions => Command::Close,
-        46 if actions => Command::Minimize,
-        3 if actions => Command::FullScreen,
-        12 if actions => Command::Quit,
-        4 if actions => Command::Hide,
         _ => return None,
     })
 }
@@ -606,6 +649,92 @@ mod tests {
             Some(Command::Quit)
         );
         assert_eq!(session_command(&config, set, 12, control), None);
+    }
+
+    #[test]
+    fn rebound_keys() {
+        let key = |text| Shortcut::from_text(text);
+        let mut config = Config {
+            actions: true,
+            search: true,
+            ..Config::DEFAULT
+        };
+        // next=N, previous=shift+N, close=H, minimize=J, cancel=X, quit none, search=Tab.
+        config.keys = [
+            Some(Shortcut {
+                hold: NONE,
+                key: 45,
+            }),
+            key("shift+45"),
+            Some(Shortcut { hold: NONE, key: 4 }),
+            Some(Shortcut {
+                hold: NONE,
+                key: 38,
+            }),
+            None,
+            None,
+            None,
+            Some(Shortcut { hold: NONE, key: 7 }),
+            Some(Shortcut {
+                hold: NONE,
+                key: KEY_TAB,
+            }),
+        ];
+        let set = config.sets[0].unwrap();
+        let run = |config: &Config, key, modifiers| session_command(config, set, key, modifiers);
+        assert_eq!(run(&config, 45, CMD), Some(Command::Next));
+        assert_eq!(run(&config, 45, SHIFT_CMD), Some(Command::Prev));
+        // Shift falls back to the plain binding.
+        assert_eq!(run(&config, 4, SHIFT_CMD), Some(Command::Close));
+        assert_eq!(run(&config, 7, CMD), Some(Command::Cancel));
+        assert_eq!(run(&config, 53, CMD), Some(Command::Cancel));
+        // The set's chord beats a binding on the same key.
+        assert_eq!(run(&config, KEY_TAB, CMD), Some(Command::Next));
+        let shifted = Set {
+            shortcut: Shortcut {
+                hold: SHIFT_CMD,
+                ..set.shortcut
+            },
+            ..set
+        };
+        let held = |config: &Config| session_command(config, shifted, 45, SHIFT_CMD);
+        assert_eq!(held(&config), Some(Command::Next));
+        let mut only_shifted = config;
+        only_shifted.keys[0] = None;
+        assert_eq!(held(&only_shifted), Some(Command::Prev));
+        // Emptied keys do nothing, the old defaults too.
+        for old in [12, 13, 46, 1, 3] {
+            assert_eq!(run(&config, old, CMD), None, "{old}");
+        }
+        // A moved key beats vim.
+        config.vim = true;
+        assert_eq!(run(&config, 4, CMD), Some(Command::Close));
+        assert_eq!(run(&config, 38, CMD), Some(Command::Minimize));
+        // A group switched off leaves its keys to vim; next and cancel stay.
+        config.actions = false;
+        assert_eq!(run(&config, 4, CMD), Some(Command::Left));
+        assert_eq!(run(&config, 45, CMD), Some(Command::Next));
+
+        let mut state = State::new();
+        state.config = config;
+        send(&mut state, KeyDown, TAB, CMD, true, Some(open(0, true)));
+        send(&mut state, KeyDown, 45, CMD, true, Some(Command::Next));
+        let repeat = decide(&mut state, false, KeyDown, 45, CMD, true);
+        assert_eq!(repeat.command, Some(Command::Next));
+        send(&mut state, KeyUp, 45, CMD, true, None);
+        // In search the rebound keys are the field's.
+        send(&mut state, KeyDown, 45, CMD, true, Some(Command::Next));
+        (state.searching, state.typing) = (true, true);
+        let repeat = decide(&mut state, false, KeyDown, 45, CMD, true);
+        assert!(repeat.swallow && repeat.command.is_none());
+        send(&mut state, KeyUp, 45, CMD, true, None);
+        for key in [45, 7, 4] {
+            send(&mut state, KeyDown, key, CMD, false, None);
+        }
+        state.searching = false;
+        send(&mut state, KeyDown, 7, CMD, true, Some(Command::Cancel));
+        assert_eq!(state.session, None);
+        send(&mut state, KeyUp, 7, CMD, true, None);
     }
 
     #[test]

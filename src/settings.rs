@@ -14,14 +14,15 @@ use objc2_app_kit::{
     NSTextView, NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    NSArray, NSBundle, NSDictionary, NSNumber, NSRect, NSString, NSURL, NSUserDefaults,
+    NSArray, NSBundle, NSDictionary, NSNumber, NSRect, NSSize, NSString, NSURL, NSUserDefaults,
 };
 
 use crate::MenuTarget;
 use crate::hotkey::{Config, Release, Set};
-use crate::keys::Shortcut;
+use crate::keys::{self, ACTIONS, Bindings, Shortcut};
 use crate::listing::{
-    self, Apps, FullScreen, Hidden, Minimized, Order, Rules, Screens, Spaces, Windowless,
+    self, Apps, FullScreen, Hidden, Minimized, MovePointer, Order, Rules, Screens, Spaces,
+    Windowless,
 };
 use crate::panel::{Delay, ShowOn, Size, Style, Theme, TitleText, Truncation, rect};
 
@@ -46,14 +47,17 @@ const EXCEPTIONS_KEY: &str = "exceptions";
 /// One line per shortcut set: `shortcut,release,apps,spaces,screens`.
 const SETS_KEY: &str = "sets";
 const DISABLED_KEY: &str = "disabledApps";
+const SESSION_KEYS_KEY: &str = "sessionKeys";
+const MOVE_POINTER_KEY: &str = "movePointer";
 const MAX_SETS: usize = 9;
 const KEY_ESCAPE: u16 = 53;
+const KEY_BACKSPACE: u16 = 51;
 /// (label, key, default) of the checkboxes on the keys tab; the tag is the index.
 const TOGGLES: [(&str, &str, bool); 6] = [
     ("ปุ่มลูกศรเลื่อนตัวเลือก", "arrows", true),
     ("ปุ่ม H J K L แบบ vim (H จะไม่ซ่อนแอป)", "vim", false),
-    ("ปุ่มคำสั่ง W M F Q H Return Space", "actionKeys", true),
-    ("S ค้นหา", "searchKey", true),
+    ("ปุ่มคำสั่งหน้าต่าง, Return, Space", "actionKeys", true),
+    ("ปุ่มค้นหา", "searchKey", true),
     ("ชี้เมาส์เพื่อเลือก", "mouseHover", false),
     ("คลิกเมาส์เพื่อสลับ", "mouseClick", true),
 ];
@@ -230,7 +234,16 @@ pub(crate) fn config() -> Config {
     let [arrows, vim, actions, search, ..] = TOGGLES.map(|(_, key, default)| flag(key, default));
     (config.arrows, config.vim, config.actions) = (arrows, vim, actions);
     config.search = search;
+    config.keys = session_keys();
     config
+}
+
+fn session_keys() -> Bindings {
+    keys::bindings_from_text(&string(SESSION_KEYS_KEY).unwrap_or_default())
+}
+
+pub(crate) fn move_pointer() -> MovePointer {
+    MovePointer::from_name(string(MOVE_POINTER_KEY).as_deref())
 }
 
 /// (hover selects, click switches)
@@ -258,6 +271,7 @@ pub(crate) struct Options {
     pub(crate) status_icons: bool,
     pub(crate) show_on: ShowOn,
     pub(crate) delay: Delay,
+    pub(crate) move_pointer: MovePointer,
     pub(crate) fade_out: bool,
     pub(crate) space_numbers: bool,
     pub(crate) full_screen_icon: bool,
@@ -290,6 +304,7 @@ impl Options {
         Options {
             show_on: ShowOn::from_name(string(SHOW_ON_KEY).as_deref()),
             delay: Delay::from_name(string(DELAY_KEY).as_deref()),
+            move_pointer: move_pointer(),
             fade_out,
             space_numbers,
             full_screen_icon,
@@ -317,7 +332,7 @@ struct Row {
     current: usize,
 }
 
-fn rows(options: Options, rules: &Rules) -> [Row; 15] {
+fn rows(options: Options, rules: &Rules) -> [Row; 16] {
     macro_rules! row {
         ($label:literal, $key:ident, $kind:ident, $value:expr) => {
             Row {
@@ -344,6 +359,12 @@ fn rows(options: Options, rules: &Rules) -> [Row; 15] {
         row!("เรียงตาม", ORDER_KEY, Order, rules.order),
         row!("แสดงที่", SHOW_ON_KEY, ShowOn, options.show_on),
         row!("หน่วงก่อนแสดง", DELAY_KEY, Delay, options.delay),
+        row!(
+            "ย้ายตัวชี้เมาส์",
+            MOVE_POINTER_KEY,
+            MovePointer,
+            options.move_pointer
+        ),
     ]
 }
 
@@ -361,6 +382,9 @@ struct Controls {
     add_set: Retained<NSButton>,
     remove_set: Retained<NSButton>,
     message: Retained<NSTextField>,
+    /// In the order of `ACTIONS`, and the message of their tab.
+    key_buttons: Vec<Retained<NSButton>>,
+    key_message: Retained<NSTextField>,
     toggles: Vec<Retained<NSButton>>,
     disabled: Retained<NSTextView>,
 }
@@ -370,8 +394,15 @@ thread_local! {
     static CONTROLS: Cell<Option<Controls>> = const { Cell::new(None) };
     /// The set shown on the keys tab.
     static SHOWN: Cell<usize> = const { Cell::new(0) };
-    /// The set being recorded; one past the last for a new one.
-    static RECORDING: Cell<Option<usize>> = const { Cell::new(None) };
+    static RECORDING: Cell<Option<Recording>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+enum Recording {
+    /// A set's shortcut; one past the last for a new one.
+    Set(usize),
+    /// An action of the open switcher.
+    Key(usize),
 }
 
 fn store(key: &str, value: &str) {
@@ -464,6 +495,7 @@ fn say(text: &str) {
     with_controls(|controls| {
         let text = NSString::from_str(text);
         controls.message.setStringValue(&text);
+        controls.key_message.setStringValue(&text);
         if text.is_empty() {
             return;
         }
@@ -515,24 +547,33 @@ fn choose_for_set(popup: usize, choice: usize) {
     refresh_controls();
 }
 
-fn record(index: usize) {
+fn record(recording: Recording) {
     if !crate::hotkey::tap_running() {
         return say("บันทึกไม่ได้: ตรวจสิทธิ์ Accessibility");
     }
-    say("กด Esc เพื่อยกเลิก");
-    RECORDING.set(Some(index));
+    say(match recording {
+        Recording::Set(_) => "กด Esc เพื่อยกเลิก",
+        Recording::Key(_) => "Esc ยกเลิก · ⌫ ลบปุ่ม",
+    });
+    RECORDING.set(Some(recording));
     crate::hotkey::start_recording();
     refresh_controls();
 }
 
 pub(crate) fn record_shown() {
-    record(SHOWN.get());
+    record(Recording::Set(SHOWN.get()));
+}
+
+pub(crate) fn record_key(button: &NSButton) {
+    if let Ok(action) = usize::try_from(button.tag()) {
+        record(Recording::Key(action));
+    }
 }
 
 pub(crate) fn add_set() {
     let len = sets().len();
     if len < MAX_SETS {
-        record(len);
+        record(Recording::Set(len));
     }
 }
 
@@ -549,8 +590,10 @@ pub(crate) fn remove_set() {
 }
 
 pub(crate) fn recorded(shortcut: Shortcut) {
-    let Some(index) = RECORDING.take() else {
-        return;
+    let index = match RECORDING.take() {
+        Some(Recording::Set(index)) => index,
+        Some(Recording::Key(action)) => return recorded_key(action, shortcut),
+        None => return,
     };
     let mut sets = sets();
     if let Some(refusal) = refusal(&sets, index, shortcut) {
@@ -563,6 +606,22 @@ pub(crate) fn recorded(shortcut: Shortcut) {
         }
         SHOWN.set(index.min(sets.len() - 1));
         store_sets(&sets);
+    }
+    refresh_controls();
+}
+
+/// Backspace leaves the action without a key.
+fn recorded_key(action: usize, key: Shortcut) {
+    let hold = key.hold;
+    let clear = key.key == KEY_BACKSPACE && !(hold.command || hold.option || hold.control);
+    if clear || keys::bindable(key) {
+        say("");
+        let mut bindings = session_keys();
+        keys::assign(&mut bindings, action, (!clear).then_some(key));
+        store(SESSION_KEYS_KEY, &keys::bindings_text(&bindings));
+        crate::hotkey::set_config(config());
+    } else {
+        say("ใช้ปุ่มเดี่ยวหรือร่วมกับ ⇧ เท่านั้น (ยกเว้น Return, Space)");
     }
     refresh_controls();
 }
@@ -728,7 +787,22 @@ fn refresh_sets(controls: &Controls) {
     for (popup, choice) in controls.set_popups.iter().zip(chosen) {
         popup.selectItemAtIndex(choice as isize);
     }
-    let title = if RECORDING.get().is_some() {
+    let recording = RECORDING.get();
+    for (action, (button, key)) in controls.key_buttons.iter().zip(session_keys()).enumerate() {
+        let mut title = match key {
+            _ if matches!(recording, Some(Recording::Key(at)) if at == action) => {
+                RECORD_PROMPT.to_string()
+            }
+            Some(key) => key.label(mtm),
+            None => "ไม่มี".to_string(),
+        };
+        // Esc always cancels.
+        if ACTIONS[action].0 == "cancel" && title != RECORD_PROMPT {
+            title = key.map_or_else(|| "⎋".to_string(), |_| format!("{title} หรือ ⎋"));
+        }
+        button.setTitle(&NSString::from_str(&title));
+    }
+    let title = if matches!(recording, Some(Recording::Set(_))) {
         RECORD_PROMPT.to_string()
     } else {
         set.shortcut.label(mtm)
@@ -874,14 +948,17 @@ fn text_list(
     // SAFETY: the title element is a view in the same window.
     unsafe { text.setAccessibilityTitleUIElement(Some(&heading)) };
     view.addSubview(&scroll);
-    let hint = label(hint, base - 44.0 - height, view, mtm);
+    let lines = hint.lines().count() as f64;
+    let below = 16.0 * (lines - 1.0);
+    let hint = label(hint, base - 44.0 - height - below, view, mtm);
+    hint.setFrameSize(NSSize::new(hint.frame().size.width, 18.0 + below));
     hint.setFont(Some(&NSFont::systemFontOfSize(
         NSFont::smallSystemFontSize(),
     )));
     let add = button(
         "เพิ่มแอป…",
         sel!(addApps:),
-        rect(6.0, base - 80.0 - height, 120.0, 30.0),
+        rect(6.0, base - 80.0 - height - below, 120.0, 30.0),
         view,
         target,
         mtm,
@@ -979,7 +1056,7 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         y - 36.0,
         76.0,
         "ไม่แสดงแอปหรือหน้าต่างเหล่านี้",
-        "บรรทัดละกฎ: bundle.id หรือ bundle.id | คำในชื่อหน้าต่าง",
+        "บรรทัดละกฎ: bundle.id หรือ bundle.id | คำในชื่อ\n| !คำ = ชื่อที่ไม่มีคำนี้ · | nowindow = ตอนไม่มีหน้าต่าง",
         0,
         target,
         mtm,
@@ -1077,6 +1154,36 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         mtm,
     );
 
+    let in_session = add_tab(&tabs, "ปุ่มในหน้าต่างเลือก", mtm);
+    let mut y = top;
+    let key_buttons = (0..)
+        .zip(ACTIONS)
+        .map(|(tag, (_, shown))| {
+            y -= 32.0;
+            let name = NSTextField::labelWithString(&NSString::from_str(shown), mtm);
+            name.setAlignment(NSTextAlignment::Right);
+            name.setFrame(rect(10.0, y + 5.0, 130.0, 20.0));
+            in_session.addSubview(&name);
+            let frame = rect(144.0, y, 248.0, 30.0);
+            let key = button("", sel!(recordKey:), frame, &in_session, target, mtm);
+            key.setTag(tag);
+            // SAFETY: the title element is a view in the same window.
+            unsafe { key.setAccessibilityTitleUIElement(Some(&name)) };
+            key
+        })
+        .collect::<Vec<_>>();
+    y -= 26.0;
+    let key_message = label("", y, &in_session, mtm);
+    key_message.setAlignment(NSTextAlignment::Center);
+    key_message.setTextColor(Some(&NSColor::systemRedColor()));
+    for text in [
+        "ปุ่มลัดของชุดเลื่อนถัดไปได้เสมอ (⇧ = ย้อนกลับ)",
+        "ปุ่มเดียวใช้ได้คำสั่งเดียว · ตอนค้นหาปุ่มเหล่านี้คือตัวอักษร",
+    ] {
+        y -= 22.0;
+        label(text, y, &in_session, mtm).setAlignment(NSTextAlignment::Center);
+    }
+
     let display = add_tab(&tabs, "การแสดง", mtm);
     let y = add_popups(
         &display,
@@ -1101,7 +1208,9 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
     tabs.setDelegate(Some(ProtocolObject::from_ref(target)));
     window.setAutorecalculatesKeyViewLoop(true);
     window.recalculateKeyViewLoop();
-    for (index, first) in [(0, 0), (1, LOOK_ROWS), (3, LOOK_ROWS + LIST_ROWS)] {
+    tabs.tabViewItemAtIndex(3)
+        .setInitialFirstResponder(key_buttons.first().map(|button| -> &NSView { button }));
+    for (index, first) in [(0, 0), (1, LOOK_ROWS), (4, LOOK_ROWS + LIST_ROWS)] {
         tabs.tabViewItemAtIndex(index)
             .setInitialFirstResponder(popups.get(first).map(|popup| -> &NSView { popup }));
     }
@@ -1123,6 +1232,8 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         add_set,
         remove_set,
         message,
+        key_buttons,
+        key_message,
         toggles,
         disabled,
     }

@@ -35,8 +35,11 @@ use objc2_application_services::{
     AXError, AXIsProcessTrusted, AXIsProcessTrustedWithOptions, AXUIElement,
     kAXTrustedCheckOptionPrompt,
 };
-use objc2_core_foundation::{CFBoolean, CFDictionary, CFType};
-use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
+use objc2_core_foundation::{CFBoolean, CFDictionary, CFType, CGPoint};
+use objc2_core_graphics::{
+    CGAssociateMouseAndMouseCursorPosition, CGError, CGEvent, CGPreflightScreenCaptureAccess,
+    CGRequestScreenCaptureAccess, CGWarpMouseCursorPosition,
+};
 use objc2_foundation::{
     NSArray, NSData, NSNotification, NSPoint, NSProcessInfo, NSSize, NSString, NSURL,
 };
@@ -129,6 +132,11 @@ define_class!(
         #[unsafe(method(removeSet:))]
         fn remove_set(&self, _sender: Option<&AnyObject>) {
             settings::remove_set();
+        }
+
+        #[unsafe(method(recordKey:))]
+        fn record_key(&self, sender: &NSButton) {
+            settings::record_key(sender);
         }
 
         #[unsafe(method(setToggle:))]
@@ -538,13 +546,19 @@ fn prompt_trust() -> bool {
     unsafe { AXIsProcessTrustedWithOptions(Some(options.as_opaque())) }
 }
 
-fn mark_other_screens(list: &mut [Window], target: &NSScreen) {
+fn frame(screen: &NSScreen) -> (f64, f64, f64, f64) {
+    let f = screen.frame();
+    (f.origin.x, f.origin.y, f.size.width, f.size.height)
+}
+
+/// Every screen's frame, the primary one first.
+fn screen_frames() -> Vec<(f64, f64, f64, f64)> {
     let mtm = MainThreadMarker::new().expect("main thread");
-    let frame = |screen: &NSScreen| {
-        let f = screen.frame();
-        (f.origin.x, f.origin.y, f.size.width, f.size.height)
-    };
-    let screens: Vec<_> = NSScreen::screens(mtm).iter().map(|s| frame(&s)).collect();
+    NSScreen::screens(mtm).iter().map(|s| frame(&s)).collect()
+}
+
+fn mark_other_screens(list: &mut [Window], target: &NSScreen) {
+    let screens = screen_frames();
     let Some(primary) = screens.first() else {
         return;
     };
@@ -681,10 +695,33 @@ fn commit() {
             .and_then(|selected| switcher.windows.get(selected))
     {
         remember(window.id);
-        if let Err((step, code)) = windows::focus(window) {
-            log(format!("focus error step={step} code={code}"));
+        match windows::focus(window) {
+            Err((step, code)) => log(format!("focus error step={step} code={code}")),
+            Ok(()) => move_pointer(window),
         }
     }
+}
+
+fn move_pointer(window: &Window) {
+    let to = settings::move_pointer();
+    if to == listing::MovePointer::Never {
+        return;
+    }
+    let Some(center) = windows::center(window) else {
+        return;
+    };
+    let pointer = CGEvent::location(CGEvent::new(None).as_deref());
+    let screens = screen_frames();
+    let primary = screens.first().map_or(0.0, |screen| screen.3);
+    if !listing::moves_pointer(to, center, (pointer.x, pointer.y), primary, &screens) {
+        return;
+    }
+    let error = CGWarpMouseCursorPosition(CGPoint::new(center.0, center.1));
+    if error != CGError::Success {
+        log(format!("pointer error code={}", error.0));
+    }
+    // Ends the pause in mouse input that a warp causes.
+    CGAssociateMouseAndMouseCursorPosition(true);
 }
 
 fn select(target: impl FnOnce(usize, usize) -> usize) {
