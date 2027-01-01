@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use dispatch2::DispatchQueue;
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopDefaultMode};
@@ -9,13 +10,17 @@ use objc2_core_graphics::{
     CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
 
-const KEY_TAB: i64 = 48;
-const KEY_ESCAPE: i64 = 53;
+use crate::keys::{Modifiers, Shortcut};
 
-static ACTIVE: AtomicBool = AtomicBool::new(false);
-static SWALLOWED_TAB: AtomicBool = AtomicBool::new(false);
-static SWALLOWED_ESCAPE: AtomicBool = AtomicBool::new(false);
+const KEY_TAB: u16 = 48;
+const KEY_ESCAPE: i64 = 53;
+const KEY_RETURN: i64 = 36;
+const KEY_SPACE: i64 = 49;
+
 static TAP: AtomicPtr<CFMachPort> = AtomicPtr::new(ptr::null_mut());
+static BLOCKED: AtomicBool = AtomicBool::new(false);
+// Locked in the tap callback: main only holds it for a plain assignment, so it cannot stall input.
+static STATE: Mutex<State> = Mutex::new(State::new());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -23,6 +28,64 @@ pub(crate) enum Command {
     Prev,
     Commit,
     Cancel,
+    Left,
+    Right,
+    Up,
+    Down,
+    Close,
+    Minimize,
+    FullScreen,
+    Quit,
+    Hide,
+    Recorded(Shortcut),
+    RecordCancel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Release {
+    Switch,
+    /// The switcher stays open until commit or cancel.
+    #[allow(dead_code)] // For the Settings wiring.
+    Stay,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Set {
+    pub(crate) shortcut: Shortcut,
+    pub(crate) release: Release,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Config {
+    pub(crate) sets: [Option<Set>; 9],
+    pub(crate) arrows: bool,
+    pub(crate) vim: bool,
+    /// W, M, F, Q, H, Return and Space. Esc always works, as do Return and Space with `Release::Stay`.
+    pub(crate) actions: bool,
+}
+
+impl Config {
+    pub(crate) const DEFAULT: Self = {
+        let mut sets = [None; 9];
+        sets[0] = Some(Set {
+            shortcut: Shortcut {
+                hold: Modifiers {
+                    command: true,
+                    option: false,
+                    control: false,
+                    shift: false,
+                },
+                key: KEY_TAB,
+            },
+            release: Release::Switch,
+        });
+        Self {
+            sets,
+            arrows: false,
+            vim: false,
+            actions: false,
+        }
+    };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,25 +95,81 @@ enum EventKind {
     FlagsChanged,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Modifiers {
-    option: bool,
-    shift: bool,
-    command: bool,
-    control: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct State {
+    config: Config,
+    /// A copy of the set that opened the switcher, so reconfiguring cannot strand it.
+    session: Option<Set>,
+    /// One bit per keycode whose keyDown was swallowed.
+    swallowed: [u128; 2],
+    recording: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct HotkeyState {
-    active: bool,
-    swallow_tab: bool,
-    swallow_escape: bool,
+impl State {
+    const fn new() -> Self {
+        Self {
+            config: Config::DEFAULT,
+            session: None,
+            swallowed: [0; 2],
+            recording: false,
+        }
+    }
+
+    fn owns(&self, key: u16) -> bool {
+        self.swallowed[usize::from(key / 128)] & (1 << (key % 128)) != 0
+    }
+
+    fn set_owned(&mut self, key: u16, owned: bool) {
+        let bit = 1 << (key % 128);
+        let word = &mut self.swallowed[usize::from(key / 128)];
+        *word = if owned { *word | bit } else { *word & !bit };
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Outcome {
     swallow: bool,
     command: Option<Command>,
+}
+
+fn state() -> MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Takes effect at once; an open session keeps the shortcut and release action it opened with.
+#[allow(dead_code)] // For the Settings wiring.
+pub(crate) fn set_config(config: Config) {
+    state().config = config;
+}
+
+/// Disables opening for the front app. An open session is not affected.
+#[allow(dead_code)] // For the exceptions wiring.
+pub(crate) fn set_blocked(blocked: bool) {
+    BLOCKED.store(blocked, Ordering::SeqCst);
+}
+
+/// The next key chord arrives as `Command::Recorded`. An open session is cancelled first.
+#[allow(dead_code)] // For the Settings wiring.
+pub(crate) fn start_recording() {
+    let open = {
+        let mut state = state();
+        state.recording = true;
+        state.session.take().is_some()
+    };
+    if open {
+        post(Command::Cancel);
+    }
+}
+
+#[allow(dead_code)] // For the Settings wiring.
+pub(crate) fn stop_recording() {
+    state().recording = false;
+}
+
+/// For a close that main starts, so releasing the modifiers does not commit again.
+#[allow(dead_code)] // For the mouse wiring.
+pub(crate) fn end_session() {
+    state().session = None;
 }
 
 pub(crate) fn start() {
@@ -106,87 +225,163 @@ fn post(command: Command) {
 }
 
 fn decide(
-    state: &mut HotkeyState,
+    state: &mut State,
+    blocked: bool,
     kind: EventKind,
     keycode: i64,
     modifiers: Modifiers,
     autorepeat: bool,
 ) -> Outcome {
     let outcome = |swallow, command| Outcome { swallow, command };
-    // Active without Command means the release was missed (e.g. behind the lock screen).
-    let missed =
-        kind == EventKind::KeyDown && keycode != KEY_ESCAPE && state.active && !modifiers.command;
+    let Some(key) = u16::try_from(keycode).ok().filter(|&key| key < 256) else {
+        return Outcome::default();
+    };
+    match kind {
+        EventKind::KeyDown => {}
+        EventKind::KeyUp => {
+            let owned = state.owns(key);
+            state.set_owned(key, false);
+            return outcome(owned, None);
+        }
+        EventKind::FlagsChanged => {
+            let released = state.session.is_some_and(|set| {
+                set.release == Release::Switch && !modifiers.contains(set.shortcut.hold)
+            });
+            if released {
+                state.session = None;
+            }
+            return outcome(false, released.then_some(Command::Commit));
+        }
+    }
+
+    // A session without its modifiers means the release was missed (e.g. behind the lock screen).
+    let missed = keycode != KEY_ESCAPE
+        && state.session.is_some_and(|set| {
+            set.release == Release::Switch && !modifiers.contains(set.shortcut.hold)
+        });
     if missed {
-        state.active = false;
+        state.session = None;
     }
     let cancel = missed.then_some(Command::Cancel);
-    match kind {
-        EventKind::KeyDown if keycode == KEY_TAB => {
-            let chord = modifiers.command && !modifiers.option && !modifiers.control;
-            let command = if modifiers.shift {
-                Command::Prev
-            } else {
-                Command::Next
-            };
-            if autorepeat && state.swallow_tab {
-                return outcome(true, (state.active && chord).then_some(command).or(cancel));
-            }
-            // A Tab already held before Command belongs to the app, which still needs its keyUp.
-            if chord && !autorepeat {
-                state.active = true;
-                state.swallow_tab = true;
-                return outcome(true, Some(command));
-            }
-            if !autorepeat {
-                state.swallow_tab = false;
-            }
-            outcome(false, cancel)
+
+    if autorepeat {
+        // Held since before we took an interest: the app has the keyDown and must get the keyUp.
+        if !state.owns(key) {
+            let swallow = !missed && (state.session.is_some() || state.recording);
+            return outcome(swallow, cancel);
         }
-        EventKind::KeyDown if keycode == KEY_ESCAPE => {
-            if autorepeat && state.swallow_escape {
-                return outcome(true, None);
-            }
-            if state.active {
-                state.active = false;
-                state.swallow_escape = true;
-                return outcome(true, Some(Command::Cancel));
-            }
-            if !autorepeat {
-                state.swallow_escape = false;
-            }
-            outcome(false, None)
-        }
-        // Still active means Command is held: Cmd+Q/W/H must not reach the front app.
-        EventKind::KeyDown => outcome(state.active, cancel),
-        EventKind::KeyUp if keycode == KEY_TAB && state.swallow_tab => {
-            state.swallow_tab = false;
-            outcome(true, None)
-        }
-        EventKind::KeyUp if keycode == KEY_ESCAPE && state.swallow_escape => {
-            state.swallow_escape = false;
-            outcome(true, None)
-        }
-        EventKind::KeyUp => outcome(false, None),
-        EventKind::FlagsChanged => {
-            if state.active && !modifiers.command {
-                state.active = false;
-                return outcome(false, Some(Command::Commit));
-            }
-            outcome(false, None)
-        }
+        // Only navigation repeats: a held W must not close window after window.
+        let command = state.session.and_then(|set| {
+            session_command(&state.config, set, key, modifiers).filter(|command| {
+                matches!(
+                    command,
+                    Command::Next
+                        | Command::Prev
+                        | Command::Left
+                        | Command::Right
+                        | Command::Up
+                        | Command::Down
+                )
+            })
+        });
+        return outcome(true, command.or(cancel));
     }
+
+    state.set_owned(key, false);
+    if missed {
+        return outcome(false, cancel);
+    }
+    if state.recording {
+        let command = if keycode == KEY_ESCAPE {
+            Some(Command::RecordCancel)
+        } else {
+            (modifiers != Modifiers::default()).then_some(Command::Recorded(Shortcut {
+                hold: modifiers,
+                key,
+            }))
+        };
+        state.recording = command.is_none();
+        state.set_owned(key, true);
+        return outcome(true, command);
+    }
+    if let Some(set) = state.session {
+        // Trigger plus an extra Option or Control is someone else's shortcut.
+        let hold = set.shortcut.hold;
+        if set.release == Release::Switch
+            && key == set.shortcut.key
+            && ((modifiers.option && !hold.option) || (modifiers.control && !hold.control))
+        {
+            return outcome(false, None);
+        }
+        let command = session_command(&state.config, set, key, modifiers);
+        if matches!(command, Some(Command::Commit | Command::Cancel)) {
+            state.session = None;
+        }
+        state.set_owned(key, true);
+        return outcome(true, command);
+    }
+    if blocked {
+        return outcome(false, None);
+    }
+    // Exact matches first, so one set's Shift shortcut beats another's backward direction.
+    let sets = state.config.sets.into_iter().flatten();
+    let opening = sets
+        .clone()
+        .find(|set| set.shortcut.key == key && set.shortcut.hold == modifiers)
+        .map(|set| (set, Command::Next))
+        .or_else(|| {
+            let unshifted = Modifiers {
+                shift: false,
+                ..modifiers
+            };
+            sets.clone()
+                .find(|set| {
+                    modifiers.shift && set.shortcut.key == key && set.shortcut.hold == unshifted
+                })
+                .map(|set| (set, Command::Prev))
+        });
+    let Some((set, command)) = opening else {
+        return outcome(false, None);
+    };
+    state.session = Some(set);
+    state.set_owned(key, true);
+    outcome(true, Some(command))
+}
+
+/// What a key means while the switcher is open.
+fn session_command(config: &Config, set: Set, key: u16, modifiers: Modifiers) -> Option<Command> {
+    if key == set.shortcut.key {
+        let backward = modifiers.shift && !set.shortcut.hold.shift;
+        return Some(if backward {
+            Command::Prev
+        } else {
+            Command::Next
+        });
+    }
+    let commits = config.actions || set.release == Release::Stay;
+    Some(match i64::from(key) {
+        KEY_ESCAPE => Command::Cancel,
+        KEY_RETURN | KEY_SPACE if commits => Command::Commit,
+        4 if config.vim => Command::Left,
+        38 if config.vim => Command::Down,
+        40 if config.vim => Command::Up,
+        37 if config.vim => Command::Right,
+        123 if config.arrows => Command::Left,
+        124 if config.arrows => Command::Right,
+        125 if config.arrows => Command::Down,
+        126 if config.arrows => Command::Up,
+        13 if config.actions => Command::Close,
+        46 if config.actions => Command::Minimize,
+        3 if config.actions => Command::FullScreen,
+        12 if config.actions => Command::Quit,
+        4 if config.actions => Command::Hide,
+        _ => return None,
+    })
 }
 
 fn handle(kind: EventKind, keycode: i64, modifiers: Modifiers, autorepeat: bool) -> bool {
-    let mut state = HotkeyState {
-        active: ACTIVE.load(Ordering::SeqCst),
-        swallow_tab: SWALLOWED_TAB.load(Ordering::SeqCst),
-        swallow_escape: SWALLOWED_ESCAPE.load(Ordering::SeqCst),
-    };
-    let outcome = decide(&mut state, kind, keycode, modifiers, autorepeat);
-    ACTIVE.store(state.active, Ordering::SeqCst);
-    SWALLOWED_TAB.store(state.swallow_tab, Ordering::SeqCst);
-    SWALLOWED_ESCAPE.store(state.swallow_escape, Ordering::SeqCst);
+    let blocked = BLOCKED.load(Ordering::SeqCst);
+    let outcome = decide(&mut state(), blocked, kind, keycode, modifiers, autorepeat);
     if let Some(command) = outcome.command {
         post(command);
     }
@@ -207,7 +402,8 @@ unsafe extern "C-unwind" fn callback(
             // SAFETY: TAP points to the live port owned by the hotkey thread.
             unsafe { CGEvent::tap_enable(&*tap, true) };
         }
-        if ACTIVE.swap(false, Ordering::SeqCst) {
+        let open = state().session.take().is_some();
+        if open {
             post(Command::Cancel);
         }
         return event.as_ptr();
@@ -246,6 +442,228 @@ unsafe extern "C-unwind" fn callback(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use EventKind::{FlagsChanged, KeyDown, KeyUp};
+
+    const TAB: i64 = KEY_TAB as i64;
+    const NONE: Modifiers = Modifiers {
+        command: false,
+        option: false,
+        control: false,
+        shift: false,
+    };
+    const CMD: Modifiers = Modifiers {
+        command: true,
+        ..NONE
+    };
+    const SHIFT_CMD: Modifiers = Modifiers { shift: true, ..CMD };
+
+    fn owning(mut state: State, key: u16) -> State {
+        state.set_owned(key, true);
+        state
+    }
+
+    fn at(active: bool, tab: bool, escape: bool) -> State {
+        let mut state = State::new();
+        state.session = state.config.sets[0].filter(|_| active);
+        state.set_owned(KEY_TAB, tab);
+        state.set_owned(53, escape);
+        state
+    }
+
+    /// Feeds one key event and checks what happened to it.
+    #[track_caller]
+    fn send(
+        state: &mut State,
+        kind: EventKind,
+        key: i64,
+        modifiers: Modifiers,
+        swallow: bool,
+        command: Option<Command>,
+    ) {
+        let outcome = decide(state, false, kind, key, modifiers, false);
+        assert_eq!(outcome, Outcome { swallow, command });
+    }
+
+    fn set(hold: Modifiers, key: u16, release: Release) -> Option<Set> {
+        Some(Set {
+            shortcut: Shortcut { hold, key },
+            release,
+        })
+    }
+
+    #[test]
+    fn several_sets() {
+        let option = Modifiers {
+            option: true,
+            ..NONE
+        };
+        let mut state = State::new();
+        state.config.sets[1] = set(SHIFT_CMD, KEY_TAB, Release::Switch);
+        state.config.sets[8] = set(option, 50, Release::Switch);
+        send(
+            &mut state,
+            KeyDown,
+            TAB,
+            SHIFT_CMD,
+            true,
+            Some(Command::Next),
+        );
+        assert_eq!(state.session, state.config.sets[1]);
+        // Shift is part of this set's hold, so releasing it switches.
+        send(
+            &mut state,
+            FlagsChanged,
+            0,
+            CMD,
+            false,
+            Some(Command::Commit),
+        );
+        send(&mut state, KeyUp, TAB, CMD, true, None);
+        send(&mut state, KeyDown, 50, option, true, Some(Command::Next));
+        send(&mut state, KeyDown, TAB, option, true, None);
+        send(
+            &mut state,
+            FlagsChanged,
+            0,
+            NONE,
+            false,
+            Some(Command::Commit),
+        );
+        state.config.sets = [None; 9];
+        send(&mut state, KeyDown, 48, CMD, false, None);
+    }
+
+    #[test]
+    fn navigation_and_action_keys() {
+        let mut state = at(true, false, false);
+        // Every group off: swallowed, no command.
+        for key in [123, 4, 13, 36, 49] {
+            send(&mut state, KeyDown, key, CMD, true, None);
+            send(&mut state, KeyUp, key, CMD, true, None);
+        }
+        state.config.actions = true;
+        send(&mut state, KeyDown, 4, CMD, true, Some(Command::Hide));
+        state.config.vim = true;
+        state.config.arrows = true;
+        for (key, command) in [
+            (4, Command::Left),
+            (38, Command::Down),
+            (40, Command::Up),
+            (37, Command::Right),
+            (123, Command::Left),
+            (124, Command::Right),
+            (125, Command::Down),
+            (126, Command::Up),
+            (13, Command::Close),
+            (46, Command::Minimize),
+            (3, Command::FullScreen),
+            (12, Command::Quit),
+        ] {
+            send(&mut state, KeyDown, key, CMD, true, Some(command));
+            let repeat = decide(&mut state, false, KeyDown, key, CMD, true);
+            let navigates = matches!(key, 4 | 37 | 38 | 40 | 123..=126);
+            assert!(repeat.swallow);
+            assert_eq!(repeat.command, navigates.then_some(command), "{key}");
+            send(&mut state, KeyUp, key, CMD, true, None);
+        }
+        for key in [36, 49] {
+            state.session = state.config.sets[0];
+            send(&mut state, KeyDown, key, CMD, true, Some(Command::Commit));
+            send(&mut state, FlagsChanged, 0, NONE, false, None);
+            send(&mut state, KeyUp, key, NONE, true, None);
+        }
+    }
+
+    #[test]
+    fn held_before_open_stays_with_the_app() {
+        let mut state = at(true, false, false);
+        state.config.actions = true;
+        let repeat = decide(&mut state, false, KeyDown, 13, CMD, true);
+        assert!(repeat.swallow && repeat.command.is_none());
+        send(&mut state, KeyUp, 13, CMD, false, None);
+    }
+
+    #[test]
+    fn stays_open_after_release() {
+        let mut state = State::new();
+        state.config.sets[0] = set(CMD, KEY_TAB, Release::Stay);
+        state.config.vim = true;
+        send(&mut state, KeyDown, TAB, CMD, true, Some(Command::Next));
+        send(&mut state, KeyUp, TAB, CMD, true, None);
+        send(&mut state, FlagsChanged, 0, NONE, false, None);
+        send(&mut state, KeyDown, TAB, NONE, true, Some(Command::Next));
+        send(&mut state, KeyDown, 38, NONE, true, Some(Command::Down));
+        send(&mut state, KeyDown, 0, NONE, true, None);
+        send(&mut state, KeyDown, 36, NONE, true, Some(Command::Commit));
+        assert_eq!(state.session, None);
+        send(&mut state, KeyUp, 36, NONE, true, None);
+        send(&mut state, KeyDown, 0, NONE, false, None);
+    }
+
+    #[test]
+    fn blocked_only_stops_opening() {
+        let mut state = State::new();
+        let blocked = decide(&mut state, true, KeyDown, TAB, CMD, false);
+        assert_eq!(blocked, Outcome::default());
+        send(&mut state, KeyUp, TAB, CMD, false, None);
+        send(&mut state, KeyDown, TAB, CMD, true, Some(Command::Next));
+        let next = decide(&mut state, true, KeyDown, TAB, CMD, false);
+        assert_eq!(next.command, Some(Command::Next));
+        let release = decide(&mut state, true, FlagsChanged, 0, NONE, false);
+        assert_eq!(release.command, Some(Command::Commit));
+    }
+
+    #[test]
+    fn recording() {
+        let mut state = State::new();
+        state.recording = true;
+        send(&mut state, FlagsChanged, 0, CMD, false, None);
+        send(&mut state, KeyDown, 0, NONE, true, None);
+        let chord = Shortcut { hold: CMD, key: 48 };
+        send(
+            &mut state,
+            KeyDown,
+            TAB,
+            CMD,
+            true,
+            Some(Command::Recorded(chord)),
+        );
+        assert!(!state.recording && state.session.is_none());
+        let repeat = decide(&mut state, false, KeyDown, TAB, CMD, true);
+        assert!(repeat.swallow && repeat.command.is_none());
+        send(&mut state, KeyUp, TAB, CMD, true, None);
+        state.recording = true;
+        send(
+            &mut state,
+            KeyDown,
+            53,
+            NONE,
+            true,
+            Some(Command::RecordCancel),
+        );
+        assert!(!state.recording);
+        send(&mut state, KeyUp, 53, NONE, true, None);
+    }
+
+    #[test]
+    fn changes_during_a_session() {
+        let mut state = State::new();
+        send(&mut state, KeyDown, TAB, CMD, true, Some(Command::Next));
+        state.config.sets = [None; 9];
+        send(
+            &mut state,
+            FlagsChanged,
+            0,
+            NONE,
+            false,
+            Some(Command::Commit),
+        );
+        send(&mut state, KeyUp, TAB, NONE, true, None);
+        // What `end_session` does.
+        state = at(true, false, false);
+        state.session = None;
+        send(&mut state, FlagsChanged, 0, NONE, false, None);
+    }
 
     #[test]
     #[allow(clippy::type_complexity)]
@@ -270,76 +688,61 @@ mod tests {
             control: true,
             ..none
         };
-        let active = HotkeyState {
-            active: true,
-            swallow_tab: true,
-            swallow_escape: false,
-        };
+        let active = at(true, true, false);
         let cases: [(
             &str,
             EventKind,
             i64,
             Modifiers,
             bool,
-            HotkeyState,
+            State,
             bool,
             Option<Command>,
-            HotkeyState,
+            State,
         ); 15] = [
             (
                 "chord opens forward",
                 EventKind::KeyDown,
-                KEY_TAB,
+                TAB,
                 command_only,
                 false,
-                HotkeyState::default(),
+                State::new(),
                 true,
                 Some(Command::Next),
-                HotkeyState {
-                    active: true,
-                    swallow_tab: true,
-                    swallow_escape: false,
-                },
+                at(true, true, false),
             ),
             (
                 "shift moves backward",
                 EventKind::KeyDown,
-                KEY_TAB,
+                TAB,
                 command_shift,
                 false,
-                HotkeyState::default(),
+                State::new(),
                 true,
                 Some(Command::Prev),
-                HotkeyState {
-                    active: true,
-                    swallow_tab: true,
-                    swallow_escape: false,
-                },
+                at(true, true, false),
             ),
             (
                 "option passthrough",
                 EventKind::KeyDown,
-                KEY_TAB,
+                TAB,
                 option_command,
                 false,
-                HotkeyState {
-                    swallow_tab: true,
-                    ..HotkeyState::default()
-                },
+                at(false, true, false),
                 false,
                 None,
-                HotkeyState::default(),
+                State::new(),
             ),
             (
                 "control passthrough",
                 EventKind::KeyDown,
-                KEY_TAB,
+                TAB,
                 command_control,
                 false,
-                HotkeyState::default(),
+                State::new(),
                 false,
                 None,
-                HotkeyState::default(),
+                State::new(),
             ),
             (
                 "command release commits",
@@ -350,11 +753,7 @@ mod tests {
                 active,
                 false,
                 Some(Command::Commit),
-                HotkeyState {
-                    active: false,
-                    swallow_tab: true,
-                    swallow_escape: false,
-                },
+                at(false, true, false),
             ),
             (
                 "escape cancels",
@@ -365,16 +764,12 @@ mod tests {
                 active,
                 true,
                 Some(Command::Cancel),
-                HotkeyState {
-                    active: false,
-                    swallow_tab: true,
-                    swallow_escape: true,
-                },
+                at(false, true, true),
             ),
             (
                 "command+tab repeat moves selection",
                 EventKind::KeyDown,
-                KEY_TAB,
+                TAB,
                 command_only,
                 true,
                 active,
@@ -385,21 +780,13 @@ mod tests {
             (
                 "tab repeat after command release swallowed",
                 EventKind::KeyDown,
-                KEY_TAB,
+                TAB,
                 none,
                 true,
-                HotkeyState {
-                    active: false,
-                    swallow_tab: true,
-                    swallow_escape: false,
-                },
+                at(false, true, false),
                 true,
                 None,
-                HotkeyState {
-                    active: false,
-                    swallow_tab: true,
-                    swallow_escape: false,
-                },
+                at(false, true, false),
             ),
             (
                 "escape repeat after cancel swallowed",
@@ -407,58 +794,43 @@ mod tests {
                 KEY_ESCAPE,
                 command_only,
                 true,
-                HotkeyState {
-                    active: false,
-                    swallow_tab: false,
-                    swallow_escape: true,
-                },
+                at(false, false, true),
                 true,
                 None,
-                HotkeyState {
-                    active: false,
-                    swallow_tab: false,
-                    swallow_escape: true,
-                },
+                at(false, false, true),
             ),
             (
                 "fresh non-repeat clears stale swallow flag",
                 EventKind::KeyDown,
-                KEY_TAB,
+                TAB,
                 none,
                 false,
-                HotkeyState {
-                    active: false,
-                    swallow_tab: true,
-                    swallow_escape: false,
-                },
+                at(false, true, false),
                 false,
                 None,
-                HotkeyState::default(),
+                State::new(),
             ),
             (
                 "tab held before command passes through",
                 EventKind::KeyDown,
-                KEY_TAB,
+                TAB,
                 command_only,
                 true,
-                HotkeyState::default(),
+                State::new(),
                 false,
                 None,
-                HotkeyState::default(),
+                State::new(),
             ),
             (
                 "tab release after chord swallowed",
                 EventKind::KeyUp,
-                KEY_TAB,
+                TAB,
                 command_only,
                 false,
                 active,
                 true,
                 None,
-                HotkeyState {
-                    active: true,
-                    ..HotkeyState::default()
-                },
+                at(true, false, false),
             ),
             (
                 "command+q while active swallowed",
@@ -469,7 +841,7 @@ mod tests {
                 active,
                 true,
                 None,
-                active,
+                owning(active, 12),
             ),
             (
                 "letter without command cancels and passes",
@@ -480,27 +852,23 @@ mod tests {
                 active,
                 false,
                 Some(Command::Cancel),
-                HotkeyState {
-                    active: false,
-                    swallow_tab: true,
-                    swallow_escape: false,
-                },
+                at(false, true, false),
             ),
             (
                 "fresh tab without command cancels and passes",
                 EventKind::KeyDown,
-                KEY_TAB,
+                TAB,
                 none,
                 false,
                 active,
                 false,
                 Some(Command::Cancel),
-                HotkeyState::default(),
+                State::new(),
             ),
         ];
         for (name, kind, keycode, modifiers, autorepeat, before, swallow, command, after) in cases {
             let mut state = before;
-            let outcome = decide(&mut state, kind, keycode, modifiers, autorepeat);
+            let outcome = decide(&mut state, false, kind, keycode, modifiers, autorepeat);
             assert_eq!(outcome, Outcome { swallow, command }, "outcome: {name}");
             assert_eq!(state, after, "state: {name}");
         }

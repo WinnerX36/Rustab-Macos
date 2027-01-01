@@ -1,5 +1,6 @@
 mod capture;
 mod hotkey;
+mod keys;
 mod panel;
 mod settings;
 mod windows;
@@ -392,6 +393,8 @@ pub(crate) fn dispatch(command: Command) {
         Command::Cancel => {
             close();
         }
+        // Not wired yet.
+        _ => log(format!("command {command:?}")),
     });
 }
 
