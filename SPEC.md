@@ -9,8 +9,9 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
   and may override `apps`, `spaces` and `screens`.
 - Release the modifiers: focus the selected window; unminimize it first when minimized. Return or Space does the
   same; Esc cancels.
-- While open, keys are swallowed. A key other than Esc without the held modifiers means the release was missed:
-  cancel; the key passes through. A chord with an extra Command, Option or Control is not ours.
+- While open, keys are swallowed. With the switch release action, a key other than Esc without the held modifiers
+  means the release was missed: cancel; the key passes through. With stay open, keys work without the modifiers
+  after release. A chord with an extra Command, Option or Control does not open the switcher.
 - Keys while open: arrows (on) and H J K L (off) move by the tile layout, up/down between rows (Titles: by row),
   wrapping. W close, M minimize, F full screen, Q quit app, H hide app (on; with vim on, H moves). The switcher
   stays open and an entry leaves only when its window or app is really gone; closes when none is left. Window
@@ -51,7 +52,8 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
   recently used. Opening with Shift selects the last entry shown.
 - In normal order, minimized and hidden-app windows sit with the other-Space windows, by recent use.
 - Empty list: do nothing. One entry: select it.
-- Options are stored in NSUserDefaults and read when the switcher opens, so changes apply from the next open.
+- Options are stored in NSUserDefaults. Filter, look and mouse options are read when the switcher opens; shortcut
+  sets, key groups and disabled apps apply as soon as they change.
   A missing or unknown value means the default (listed first).
   - `style`: `Thumbnails`, `App Icons`, `Titles` (also quick choices in the menu).
   - `size`: `medium`, `small` (x0.8), `large` (x1.25).

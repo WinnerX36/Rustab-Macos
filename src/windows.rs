@@ -587,7 +587,12 @@ fn perform(element: &Element, id: u32, action: Action) -> Option<Done> {
             if !sent(error) {
                 Some(Done::Failed)
             } else if minimize {
-                attribute_bool(window, name).map(Done::Minimized)
+                // The animation can outlast the messaging timeout.
+                let confirmed = (0..10).any(|_| {
+                    thread::sleep(Duration::from_millis(200));
+                    attribute_bool(window, name) == Some(!on)
+                });
+                (confirmed || error == AXError::Success).then_some(Done::Minimized(!on))
             } else {
                 // The Space transition is animated.
                 thread::sleep(Duration::from_millis(1500));
