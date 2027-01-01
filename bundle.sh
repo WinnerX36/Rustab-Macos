@@ -2,7 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-cargo build --release
+# Keep the builder's home folder out of the binary.
+RUSTFLAGS="--remap-path-prefix=$HOME=/build" cargo build --release
 
 APP="rustab.app"
 rm -rf "$APP"
@@ -20,3 +21,12 @@ else
 fi
 
 codesign --verify --strict --verbose=2 "$APP"
+
+# ./bundle.sh dmg also makes the installer image.
+if [ "${1:-}" = "dmg" ]; then
+    STAGE="$(mktemp -d)"
+    trap 'rm -rf "$STAGE"' EXIT
+    cp -R "$APP" "$STAGE/"
+    ln -s /Applications "$STAGE/Applications"
+    hdiutil create -volname rustab -srcfolder "$STAGE" -format UDZO -ov rustab.dmg
+fi
