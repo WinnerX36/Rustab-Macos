@@ -618,6 +618,8 @@ struct Preview {
     /// Addresses of the row's control and of the first responder last seen.
     row: usize,
     focus: usize,
+    /// A tab was just shown: focus that AppKit moves on its own is not the user's.
+    settling: bool,
     occluded: bool,
 }
 
@@ -661,6 +663,13 @@ fn value(key: &str) -> String {
 }
 
 impl Preview {
+    /// Whether `window` is the Settings window, not a file panel that shares its delegate.
+    fn owns(&self, window: &NSWindow) -> bool {
+        self.tabs
+            .window()
+            .is_some_and(|own| address(&*own) == address(window))
+    }
+
     /// Animates only in a window that can be seen.
     fn play(&mut self) {
         let shown = self.tabs.window().is_some_and(|window| window.isVisible());
@@ -736,9 +745,14 @@ pub(crate) fn focus_changed(window: &NSWindow) {
     let responder = window.firstResponder();
     let mut changed = false;
     with_preview(|preview| {
+        if !preview.owns(window) {
+            return;
+        }
         let now = first_responder(window);
-        changed = preview.focus != now;
+        changed = !preview.settling && preview.focus != now;
         preview.focus = now;
+        // AppKit has placed the focus once the window is key and has updated.
+        preview.settling &= !window.isKeyWindow();
     });
     if changed
         && let Some(view) = responder.and_then(|responder| responder.downcast::<NSView>().ok())
@@ -752,6 +766,7 @@ pub(crate) fn preview_tab(item: &NSTabViewItem) {
     let mtm = MainThreadMarker::new().expect("main thread");
     if let Some(view) = item.initialFirstResponder(mtm) {
         preview(&view);
+        with_preview(|preview| preview.settling = true);
     }
 }
 
@@ -761,11 +776,7 @@ pub(crate) fn occlusion_changed(window: &NSWindow) {
         .occlusionState()
         .contains(NSWindowOcclusionState::Visible);
     with_preview(|preview| {
-        if preview
-            .tabs
-            .window()
-            .is_none_or(|own| address(&*own) != address(window))
-        {
+        if !preview.owns(window) {
             return;
         }
         preview.occluded = !visible;
@@ -777,8 +788,12 @@ pub(crate) fn occlusion_changed(window: &NSWindow) {
     });
 }
 
-pub(crate) fn closed() {
-    with_preview(|preview| preview.demo.stop());
+pub(crate) fn closed(window: &NSWindow) {
+    with_preview(|preview| {
+        if preview.owns(window) {
+            preview.demo.stop();
+        }
+    });
 }
 
 fn store(key: &str, value: &str) {
@@ -1935,7 +1950,7 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
     let mut y = top;
     let key_buttons = (0..)
         .zip(ACTIONS)
-        .map(|(tag, (_, (th, en)))| {
+        .map(|(tag, (action, (th, en)))| {
             y -= 32.0;
             let name = NSTextField::labelWithString(&NSString::from_str(tr(th, en)), mtm);
             name.setAlignment(NSTextAlignment::Right);
@@ -1943,7 +1958,7 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
             in_session.addSubview(&name);
             let frame = rect(144.0, y, 248.0, 30.0);
             let key = button(
-                "sessionKeys",
+                &format!("sessionKeys:{action}"),
                 "",
                 sel!(recordKey:),
                 frame,
@@ -2094,6 +2109,7 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         key: String::new(),
         row: 0,
         focus: 0,
+        settling: false,
         occluded: false,
     }));
     Controls {

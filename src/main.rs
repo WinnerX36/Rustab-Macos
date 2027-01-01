@@ -294,9 +294,11 @@ define_class!(
         }
 
         #[unsafe(method(windowWillClose:))]
-        fn window_will_close(&self, _notification: &NSNotification) {
+        fn window_will_close(&self, notification: &NSNotification) {
             settings::stop_recording();
-            settings::closed();
+            if let Some(window) = window_of(notification) {
+                settings::closed(&window);
+            }
         }
     }
 

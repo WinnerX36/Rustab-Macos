@@ -14,7 +14,8 @@ use objc2_quartz_core::{
     kCATruncationStart,
 };
 
-use crate::panel::{Style, Truncation, rect};
+use crate::keys::ACTIONS;
+use crate::panel::{MenuIcon, Style, Truncation, rect};
 use crate::tr;
 
 const WIDTH: f64 = 400.0;
@@ -215,6 +216,8 @@ struct Desk {
     label: Text,
     light: bool,
     menubar: bool,
+    /// A taller menu bar showing this choice of rustab's icon.
+    icon: Option<MenuIcon>,
     windows: Vec<Window>,
 }
 
@@ -224,6 +227,7 @@ fn desk(area: Area) -> Desk {
         label: NONE,
         light: false,
         menubar: false,
+        icon: None,
         windows: Vec::new(),
     }
 }
@@ -381,14 +385,64 @@ fn swipe(value: &str) -> Scene {
     }
 }
 
-/// The scene for a stored key and value. Keys without a picture get the empty desktop.
+/// What a key of the open switcher does to the selected tile, by its name in `ACTIONS`.
+fn session(action: &str) -> Scene {
+    if action == "search" {
+        return scene("searchKey", "true");
+    }
+    let before = panel(tiles(&[CAL, DOC, NOTE, PHOTO]));
+    let mut after = before.clone();
+    let pages = |tile: &Tile| tile.color == DOC.color;
+    match action {
+        "next" => after.selected = 2,
+        "previous" => after.selected = 0,
+        "close" => drop(after.tiles.remove(1)),
+        "minimize" => after.tiles[1].tag = ("ย่ออยู่", "minimized"),
+        "fullscreen" => after.tiles[1].tag = ("เต็มจอ", "full screen"),
+        "quit" => after.tiles.retain(|tile| !pages(tile)),
+        "hide" => {
+            for tile in after.tiles.iter_mut().filter(|tile| pages(tile)) {
+                tile.tag = ("ซ่อนอยู่", "hidden");
+            }
+        }
+        _ => {}
+    }
+    let caption = match ACTIONS.iter().find(|(name, _)| *name == action) {
+        Some(&("cancel", _)) => ("กด Esc", "Press Esc"),
+        Some(&(_, label)) => label,
+        None => NONE,
+    };
+    let mut scene = act(before, caption, None, after);
+    if action == "cancel" {
+        // Back to the window in use, the first in the list.
+        scene.steps[3].caption = ("ไม่สลับหน้าต่าง", "Nothing switches");
+        scene.steps[3].windows = vec![chosen(CAL.color)];
+    }
+    scene
+}
+
+/// The scene for a stored key and value. Keys without a picture of their own show plain switching.
 fn scene(key: &str, value: &str) -> Scene {
     let on = value == "true";
     let all = || panel(tiles(&[DOC, CAL, PHOTO]));
     let list = |wins: &[Win]| basic(vec![panel(tiles(wins))]);
     let big = || Panel { k: 1.15, ..all() };
+    if let Some(action) = key.strip_prefix("sessionKeys:") {
+        return session(action);
+    }
     match key {
         "gesture" => swipe(value),
+        "menuIcon" => {
+            let mut bar = desk((0.0, 0.0, WIDTH, HEIGHT));
+            bar.menubar = true;
+            bar.icon = Some(MenuIcon::from_name(Some(value)));
+            Scene {
+                desks: vec![bar],
+                steps: vec![step(1.0, NONE, Vec::new())],
+                still: 0,
+                trail: None,
+            }
+        }
         "style" => {
             let mut p = all();
             p.style = Style::from_name(Some(value));
@@ -796,18 +850,13 @@ fn scene(key: &str, value: &str) -> Scene {
                 scene
             }
         }
-        _ => Scene {
-            desks: vec![desk((0.0, 0.0, WIDTH, HEIGHT))],
-            steps: vec![step(1.0, NONE, Vec::new())],
-            still: 0,
-            trail: None,
-        },
+        _ => basic(vec![all()]),
     }
 }
 
 /// What the key does, for the label under the scene. Unknown keys get nothing.
 fn explanation(key: &str) -> Text {
-    match key {
+    match key.split_once(':').map_or(key, |(key, _)| key) {
         "style" => (
             "หน้าต่างเลือกแสดงเป็นภาพหน้าต่าง ไอคอนแอป หรือรายชื่อ",
             "The switcher shows window pictures, app icons or a list of titles.",
@@ -1104,6 +1153,36 @@ fn draw_window(parent: &CALayer, window: &Window) {
     }
 }
 
+/// A menu bar large enough to tell the icons apart.
+fn draw_menubar(parent: &CALayer, (x, y, w, _): Area, icon: MenuIcon) {
+    boxed(parent, (x, y, w, 28.0), (235, 235, 235), 1.0, 3.0);
+    label(parent, "09:41", (x + w - 50.0, y + 14.0, 44.0), BLACK);
+    let (left, top) = (x + w - 82.0, y + 5.0);
+    let outline = |area| ring(&boxed(parent, area, WHITE, 1.0, 2.0), BLACK, 1.5);
+    match icon {
+        // The letter of assets/menubar.png.
+        MenuIcon::Default => text(
+            parent,
+            "R",
+            (left, y + 14.0, 18.0),
+            18.0,
+            BLACK,
+            Align::Center,
+            Truncation::End,
+        ),
+        MenuIcon::Windows => {
+            outline((left, top, 14.0, 12.0));
+            outline((left + 5.0, top + 6.0, 14.0, 12.0));
+        }
+        MenuIcon::Grid => {
+            for (dx, dy) in [(0.0, 0.0), (10.0, 0.0), (0.0, 10.0), (10.0, 10.0)] {
+                outline((left + dx, top + dy, 8.0, 8.0));
+            }
+        }
+        MenuIcon::Hidden => {}
+    }
+}
+
 fn draw_panel(parent: &CALayer, panel: &Panel) {
     let (area, places) = panel.layout();
     let (back, ink, edge): (Rgb, Rgb, Rgb) = if panel.light {
@@ -1297,7 +1376,9 @@ fn render(root: &CALayer, scene: &Scene, still: Option<usize>) {
             (61, 100, 117)
         };
         boxed(root, desk.area, back, 1.0, 9.0);
-        if desk.menubar {
+        if let Some(icon) = desk.icon {
+            draw_menubar(root, desk.area, icon);
+        } else if desk.menubar {
             boxed(root, (x, y, w, 12.0), (235, 235, 235), 1.0, 3.0);
             label(root, tr("แถบเมนู", "Menu bar"), (x, y + 6.0, w), BLACK);
         }
@@ -1515,7 +1596,7 @@ mod tests {
             "truncation" Truncation, "showOn" ShowOn, "delay" Delay, "apps" Apps,
             "spaces" Spaces, "screens" Screens, "minimized" Minimized, "hiddenApps" Hidden,
             "fullScreen" FullScreen, "windowless" Windowless, "order" Order,
-            "movePointer" MovePointer, "gesture" Gesture,
+            "movePointer" MovePointer, "gesture" Gesture, "menuIcon" MenuIcon,
         );
         all.extend(BOOLS.iter().map(|&key| (key, vec!["true", "false"])));
         all
@@ -1528,6 +1609,34 @@ mod tests {
         for key in crate::settings::keys().into_iter().chain(buttons) {
             let (thai, english) = explanation(key);
             assert!(!thai.is_empty() && !english.is_empty(), "{key}");
+        }
+    }
+
+    #[test]
+    fn no_option_leaves_an_empty_desktop() {
+        let buttons = ["startAtLogin", "export", "import", "reset"];
+        let mut keys: Vec<String> = crate::settings::keys()
+            .into_iter()
+            .chain(buttons)
+            .map(str::to_string)
+            .collect();
+        keys.extend(ACTIONS.map(|(action, _)| format!("sessionKeys:{action}")));
+        let choices = choices();
+        for key in &keys {
+            assert!(!explanation(key).0.is_empty(), "{key}");
+            let values = choices.iter().find(|(other, _)| other == key);
+            // `value` in settings.rs says "false" for keys without choices.
+            for value in values.map_or_else(|| vec!["false"], |(_, values)| values.clone()) {
+                let scene = scene(key, value);
+                let panel = scene
+                    .steps
+                    .iter()
+                    .flat_map(|step| &step.panels)
+                    .any(|panel| !panel.tiles.is_empty());
+                let menubar = scene.desks.iter().any(|desk| desk.menubar);
+                let off = (key.as_str(), value) == ("gesture", "off");
+                assert!(panel || menubar || off, "{key} = {value}");
+            }
         }
     }
 
@@ -1710,5 +1819,15 @@ mod tests {
             .collect();
         sheet("movePointer-steps", false, &moves);
         sheet("gesture", false, &cells(&["gesture"]));
+        let still = |key, value| (format!("{key} = {value}"), key, value, usize::MAX);
+        for (action, _) in ACTIONS {
+            let key: &str = format!("sessionKeys:{action}").leak();
+            sheet(&format!("new-{action}"), false, &[still(key, "false")]);
+        }
+        for icon in MenuIcon::ALL {
+            let name = format!("new-menuIcon-{}", icon.name());
+            sheet(&name, false, &[still("menuIcon", icon.name())]);
+        }
+        sheet("new-plain", false, &[still("language", "system")]);
     }
 }

@@ -161,7 +161,8 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
   440x740 pt. Above the tabs, shared by all of them, is one animated preview (`src/demo.rs`) with a one-line
   explanation. It follows the option under the pointer, the one just changed or the one with keyboard focus, shows
   the current value and marks that row; leaving a row keeps it, and opening the window or a tab shows the tab's
-  first option. Options without a picture show only the explanation. Nothing animates while the window is closed or
+  first option. Each Actions key shows what it does to the selected window, the menu icon choices show a menu bar, and
+  options without a picture of their own show plain switching with their explanation. Nothing animates while the window is closed or
   fully covered; there are no timers. Reduce Motion shows a still picture.
   Tabs "ทั่วไป" (start at login showing the real SMAppService state, menu bar icon, language, background
   capture, export, import, reset), "หน้าตา" (appearance, status icons, badges, tile buttons), "หน้าต่าง" (which windows), "ปุ่ม" (shortcuts, key groups, mouse, disabled apps), "ปุ่มคำสั่ง" (one button per rebindable action: press it, then a
