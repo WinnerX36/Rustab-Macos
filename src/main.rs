@@ -1,5 +1,7 @@
 mod capture;
 mod gesture;
+#[allow(dead_code)]
+mod demo;
 mod hotkey;
 mod keys;
 mod listing;
