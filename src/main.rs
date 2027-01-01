@@ -242,6 +242,12 @@ define_class!(
 
     // SAFETY: the methods match the optional NSWindowDelegate signatures.
     unsafe impl NSWindowDelegate for MenuTarget {
+        // The login item may have been approved in System Settings meanwhile.
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn window_did_become_key(&self, _notification: &NSNotification) {
+            settings::login_changed();
+        }
+
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
             settings::stop_recording();

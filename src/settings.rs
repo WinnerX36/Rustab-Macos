@@ -977,21 +977,29 @@ fn language() -> Language {
     Language::from_name(string(LANGUAGE_KEY).as_deref())
 }
 
-/// `preferred` is the user's first preferred language, such as "th-TH".
-fn is_thai(language: Language, preferred: &str) -> bool {
+/// `preferred` is the user's preferred languages, such as "en-TH". System is Thai if any of them
+/// is Thai or the first one's region is Thailand.
+fn is_thai(language: Language, preferred: &[impl AsRef<str>]) -> bool {
     match language {
         Language::Thai => true,
         Language::English => false,
-        Language::System => preferred == "th" || preferred.starts_with("th-"),
+        Language::System => {
+            preferred
+                .iter()
+                .any(|name| name.as_ref().split('-').next() == Some("th"))
+                || preferred
+                    .first()
+                    .is_some_and(|name| name.as_ref().split('-').skip(1).any(|part| part == "TH"))
+        }
     }
 }
 
 /// Reads the language into what `tr` uses.
 pub(crate) fn load_language() {
-    let preferred = NSLocale::preferredLanguages()
-        .firstObject()
+    let preferred: Vec<String> = NSLocale::preferredLanguages()
+        .iter()
         .map(|name| name.to_string())
-        .unwrap_or_default();
+        .collect();
     crate::set_thai(is_thai(language(), &preferred));
 }
 
@@ -1085,6 +1093,17 @@ fn boolean(value: &AnyObject) -> Option<bool> {
         .find(|&on| std::ptr::addr_eq(value, CFBoolean::new(on)))
 }
 
+/// A stored value as it goes into a file. A number stored for a boolean counts, as in `flag`.
+fn exported(kind: Kind, value: Retained<AnyObject>) -> Option<Retained<AnyObject>> {
+    match kind {
+        Kind::Text => value.downcast_ref::<NSString>().is_some().then_some(value),
+        Kind::Bool => {
+            let on = value.downcast_ref::<NSNumber>()?.boolValue();
+            Some(NSNumber::new_bool(on).into())
+        }
+    }
+}
+
 /// Stores `values`; every other known key goes back to its default.
 fn replace_settings(values: &[(&str, Value)]) {
     let defaults = NSUserDefaults::standardUserDefaults();
@@ -1126,10 +1145,9 @@ pub(crate) fn export() {
     let mut values: Vec<Retained<AnyObject>> = Vec::new();
     for (key, kind) in KEYS {
         let name = NSString::from_str(key);
-        let value = defaults.objectForKey(&name).filter(|value| match kind {
-            Kind::Text => value.downcast_ref::<NSString>().is_some(),
-            Kind::Bool => boolean(value).is_some(),
-        });
+        let value = defaults
+            .objectForKey(&name)
+            .and_then(|value| exported(kind, value));
         if let Some(value) = value {
             names.push(name);
             values.push(value);
@@ -1164,7 +1182,16 @@ pub(crate) fn import() {
     };
     let mut bytes = Vec::new();
     // One byte over the limit is enough to refuse it.
-    let read = std::fs::File::open(path.to_string())
+    let path = path.to_string();
+    // Opening a FIFO would block the main thread.
+    let read = std::fs::metadata(&path)
+        .and_then(|data| {
+            if data.is_file() {
+                std::fs::File::open(&path)
+            } else {
+                Err(std::io::ErrorKind::InvalidInput.into())
+            }
+        })
         .and_then(|file| file.take(MAX_IMPORT as u64 + 1).read_to_end(&mut bytes));
     let parsed = match read {
         Ok(_) => parse_settings(&bytes),
@@ -1189,10 +1216,11 @@ pub(crate) fn reset() {
             "Shortcuts, command keys, excluded and disabled app lists, appearance, language and all other options return to their defaults. Start at login is not changed.",
         ),
     );
-    // AppKit gives a button titled "Cancel" Escape; it is the default here, so Return.
+    // Escape cancels in both languages; no button takes Return.
     let cancel = alert.addButtonWithTitle(&NSString::from_str(tr("ยกเลิก", "Cancel")));
-    cancel.setKeyEquivalent(&NSString::from_str("\r"));
-    alert.addButtonWithTitle(&NSString::from_str(tr("รีเซ็ต", "Reset")));
+    cancel.setKeyEquivalent(&NSString::from_str("\u{1b}"));
+    let reset = alert.addButtonWithTitle(&NSString::from_str(tr("รีเซ็ต", "Reset")));
+    reset.setKeyEquivalent(&NSString::from_str(""));
     if alert.runModal() == NSAlertSecondButtonReturn {
         replace_settings(&[]);
     }
@@ -1822,6 +1850,15 @@ mod tests {
     }
 
     #[test]
+    fn numbers_export_as_booleans() {
+        for (stored, on) in [(1, true), (0, false)] {
+            let value = exported(Kind::Bool, NSNumber::new_i32(stored).into()).unwrap();
+            assert_eq!(boolean(&value), Some(on));
+        }
+        assert!(exported(Kind::Bool, NSString::from_str("1").into()).is_none());
+    }
+
+    #[test]
     fn every_key_is_listed() {
         let listed = |key: &str| KEYS.iter().filter(|(other, _)| *other == key).count() == 1;
         let mut constants = 0;
@@ -1846,7 +1883,17 @@ mod tests {
             (Some("en"), "th-TH", false),
             (Some("xx"), "fr", false),
         ] {
-            assert_eq!(is_thai(Language::from_name(stored), preferred), thai);
+            assert_eq!(is_thai(Language::from_name(stored), &[preferred]), thai);
+        }
+        for (preferred, thai) in [
+            (&["en-TH"][..], true),
+            (&["en-US", "th-TH"], true),
+            (&["en-US"], false),
+            (&["th"], true),
+            (&["the-XX"], false),
+            (&["en-US", "en-TH"], false),
+        ] {
+            assert_eq!(is_thai(Language::System, preferred), thai);
         }
         assert_eq!(MenuIcon::from_name(None), MenuIcon::Default);
         assert_eq!(MenuIcon::from_name(Some("junk")), MenuIcon::Default);

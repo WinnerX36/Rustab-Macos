@@ -61,16 +61,18 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
 - Opening the app again while it runs (Finder, Spotlight, `open`) shows the menu bar menu at the pointer.
 - Menu bar icon (`menuIcon`): `default` (assets/menubar.png), the SF Symbols `macwindow.on.rectangle` or
   `square.grid.2x2`, or `hidden`; applies at once. Hidden, opening the app again still shows the menu.
-- Language (`language`): `system` (Thai if the first preferred language is Thai, else English), `th`, `en`. Every
+- Language (`language`): `system` (Thai if any preferred language is Thai or the
+  first one's region is TH, else English), `th`, `en`. Every
   user-visible text goes through `tr(thai, english)`; a change rebuilds an open Settings window. Stored values do
   not depend on it.
 - Background capture (`backgroundCapture`, false): every 10 s, while the switcher is closed, Screen Recording is
   granted and the style is Thumbnails or preview is on, listed windows are captured off the main thread. Up to 30
   pictures of at most 800x446 pixels stay in memory, closed windows lose theirs, and the switcher and preview show
-  them until fresh ones arrive. Off means no timer and no pictures. It uses more power.
-- Export, import and reset cover exactly the keys in `KEYS` (not the login item). A property list; import is limited
+  them until fresh ones arrive. Nothing is captured while the screen is locked, the session is switched out
+  or the main display sleeps. Off means no timer and no pictures. It uses more power.
+- Export, import and reset cover exactly the keys in `KEYS` (not the login item). A property list; import takes only a regular file, is limited
   to 1 MiB, checks every known key's type first, skips unknown keys, sends missing ones back to default, and changes
-  nothing for a bad file or one with only unknown keys. Reset asks first, Cancel being the default.
+  nothing for a bad file or one with only unknown keys. Reset asks first; Escape cancels and Return does not reset.
 - Menu bar item: status line, style choice, "ตั้งค่า…", "เปิดเองตอน login" (off until clicked), Report Bug, Quit.
   Status is read each time the menu opens: working, missing Accessibility, or the shortcut not working (the first set's label); a missing
   Screen Recording grant is appended to the working text.

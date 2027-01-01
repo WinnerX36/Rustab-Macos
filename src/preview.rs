@@ -166,7 +166,10 @@ fn show(target: Target, image: &CGImage, generation: u64) {
         let image = NSImage::initWithCGImage_size(NSImage::alloc(), image, NSSize::new(w, h));
         panel.setFrame_display(frame, false);
         view.setImage(Some(&image));
-        panel.setAlphaValue(if target.fade { 0.0 } else { 1.0 });
+        // Visible means a cached picture is up, maybe mid-fade: its alpha stays.
+        if target.fade || !panel.isVisible() {
+            panel.setAlphaValue(if target.fade { 0.0 } else { 1.0 });
+        }
         panel.orderFrontRegardless();
     });
     if target.fade {

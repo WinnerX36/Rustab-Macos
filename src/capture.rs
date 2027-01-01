@@ -8,8 +8,11 @@ use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::AllocAnyThread;
 use objc2::rc::autoreleasepool;
-use objc2_core_foundation::CFRetained;
-use objc2_core_graphics::{CGImage, CGPreflightScreenCaptureAccess};
+use objc2_core_foundation::{CFBoolean, CFNumber, CFRetained, CFString, CFType};
+use objc2_core_graphics::{
+    CGDisplayIsAsleep, CGImage, CGMainDisplayID, CGPreflightScreenCaptureAccess,
+    CGSessionCopyCurrentDictionary,
+};
 use objc2_foundation::NSError;
 use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration, SCWindow,
@@ -193,7 +196,7 @@ fn tick(chain: u64) {
         return;
     }
     later(chain);
-    if crate::switcher_open() {
+    if crate::switcher_open() || away() {
         return;
     }
     let options = Options::load();
@@ -238,7 +241,10 @@ fn tick(chain: u64) {
                                 return;
                             };
                             DispatchQueue::main().exec_async(move || {
-                                if CHAIN.get() == chain {
+                                // Not over a newer picture from a switcher opened since.
+                                if CHAIN.get() == chain
+                                    && GENERATION.load(Ordering::SeqCst) == generation
+                                {
                                     keep(id, image.get());
                                 }
                             });
@@ -248,6 +254,25 @@ fn tick(chain: u64) {
             });
         });
     });
+}
+
+/// Whether nobody can be looking: screen locked, session switched out or main display asleep.
+fn away() -> bool {
+    let Some(session) = CGSessionCopyCurrentDictionary() else {
+        return true;
+    };
+    // SAFETY: the session dictionary has string keys and Core Foundation values.
+    let session = unsafe { session.cast_unchecked::<CFString, CFType>() };
+    let flag = |key| {
+        let value = session.get(&CFString::from_static_str(key))?;
+        match value.downcast::<CFBoolean>() {
+            Ok(on) => Some(on.value()),
+            Err(value) => Some(value.downcast::<CFNumber>().ok()?.as_i64()? != 0),
+        }
+    };
+    flag("CGSSessionScreenIsLocked") == Some(true)
+        || flag("kCGSSessionOnConsoleKey") == Some(false)
+        || CGDisplayIsAsleep(CGMainDisplayID())
 }
 
 /// Pixel size within `KEPT` with the window's shape.
@@ -283,6 +308,9 @@ pub(crate) fn one(
                 // SAFETY: content is a valid SCShareableContent.
                 let windows = unsafe { content.windows() };
                 for &(id, width, height) in &requests {
+                    if !current() {
+                        return;
+                    }
                     // SAFETY: windowID is a plain property of a valid SCWindow.
                     let window = windows
                         .iter()
