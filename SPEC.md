@@ -18,8 +18,12 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
   actions need the AX element with that window ID, else a beep (often a window on another Space). Quit is
   `terminate()` only, never Finder; nothing acts on rustab itself. An extra modifier (Control-Command-Q) is not an
   action. Releasing right after M, H or Q on the same entry only closes the switcher, so it does not undo them.
-- Mouse: hover selects (off) once the pointer has moved since open; a press selects and its release in the same tile switches
-  (on); a click outside the panel cancels and still reaches what is under it.
+  The tile buttons (see Mouse) do the same for their own entry.
+- Mouse: hover selects (off) once the pointer has moved since open; a press selects and its release in the same tile
+  switches (on); a click outside the panel cancels and still reaches what is under it. Once the pointer has moved,
+  the tile under it shows buttons: quit app, close window, minimize, full screen (top-left; Titles: end of the row).
+  They work with both mouse options off, fire on mouse-up on the same button of the same entry, never switch, and
+  ignore the second click of a double-click.
 - Disabled apps: while a listed app is in front (`bundle.id | fullscreen`: only while it is full screen) the
   shortcuts do not open the switcher. Updated on app activation, Space change and list change.
 - Lists windows on the current Space (front to back), then windows on other Spaces (full-screen ones included),

@@ -43,9 +43,14 @@ define_class!(
             crate::mouse_moved(event.locationInWindow());
         }
 
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            hover(None);
+        }
+
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            crate::mouse_down(event.locationInWindow());
+            crate::mouse_down(event.locationInWindow(), event.clickCount());
         }
 
         #[unsafe(method(mouseUp:))]
@@ -401,6 +406,62 @@ fn title_layout(
     }
 }
 
+/// The buttons on a hovered tile, in the order drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Button {
+    Quit,
+    Close,
+    Minimize,
+    FullScreen,
+}
+
+impl Button {
+    const ALL: [Button; 4] = [
+        Button::Quit,
+        Button::Close,
+        Button::Minimize,
+        Button::FullScreen,
+    ];
+
+    /// SF Symbol and accessibility description.
+    fn symbol(self) -> (&'static str, &'static str) {
+        match self {
+            Button::Quit => ("power", "quit app"),
+            Button::Close => ("xmark", "close window"),
+            Button::Minimize => ("minus", "minimize"),
+            Button::FullScreen => ("arrow.up.left.and.arrow.down.right", "full screen"),
+        }
+    }
+}
+
+/// Button frames inside a tile of `size`, with a bottom-left origin; they shrink in a narrow tile.
+fn button_frames(style: Style, m: &Metrics, (w, h): (f64, f64)) -> [NSRect; 4] {
+    const INSET: f64 = 4.0;
+    const GAP: f64 = 3.0;
+    let side = (m.badge + 4.0)
+        .min((w - 2.0 * INSET - 3.0 * GAP) / 4.0)
+        .min(h - 2.0 * INSET)
+        .max(0.0);
+    let (x, y) = if style == Style::Titles {
+        let row = 4.0 * side + 3.0 * GAP;
+        ((w - m.tile_padding - row).max(INSET), (h - side) / 2.0)
+    } else if style == Style::Thumbnails {
+        // On the title line, so the icon and letters are covered whole, not sliced.
+        let y = h - m.tile_padding - (m.icon + side) / 2.0;
+        (INSET, y.clamp(0.0, (h - side).max(0.0)))
+    } else {
+        (INSET, h - INSET - side)
+    };
+    std::array::from_fn(|at| rect(x + at as f64 * (side + GAP), y, side, side))
+}
+
+fn contains(frame: NSRect, point: NSPoint) -> bool {
+    point.x >= frame.origin.x
+        && point.x < frame.origin.x + frame.size.width
+        && point.y >= frame.origin.y
+        && point.y < frame.origin.y + frame.size.height
+}
+
 struct Item {
     id: u32,
     title: String,
@@ -423,6 +484,8 @@ struct Ui {
     effect: Retained<Effect>,
     items: Vec<Item>,
     tiles: Vec<Tile>,
+    /// The hovered tile (offset in `tiles`) and the view holding its buttons.
+    buttons: Option<(usize, Retained<NSView>)>,
     selected: Option<usize>,
     first: usize,
     thumb_height: f64,
@@ -510,17 +573,78 @@ pub(crate) fn update_list(windows: &[Window], selected: Option<usize>, options: 
 /// The entry drawn at a point in panel coordinates.
 pub(crate) fn tile_at(point: NSPoint) -> Option<usize> {
     let mut found = None;
+    with_ui(|ui| found = offset_at(ui, point).map(|at| ui.first + at));
+    found
+}
+
+fn offset_at(ui: &Ui, point: NSPoint) -> Option<usize> {
+    ui.tiles
+        .iter()
+        .position(|tile| contains(tile.view.frame(), point))
+}
+
+/// The visible button at a point in panel coordinates.
+pub(crate) fn button_at(point: NSPoint) -> Option<Button> {
+    let mut found = None;
     with_ui(|ui| {
-        let inside = |tile: &Tile| {
-            let f = tile.view.frame();
-            point.x >= f.origin.x
-                && point.x < f.origin.x + f.size.width
-                && point.y >= f.origin.y
-                && point.y < f.origin.y + f.size.height
+        let Some((offset, _)) = ui.buttons else {
+            return;
         };
-        found = ui.tiles.iter().position(inside).map(|at| ui.first + at);
+        let tile = ui.tiles[offset].view.frame();
+        let local = NSPoint::new(point.x - tile.origin.x, point.y - tile.origin.y);
+        let frames = button_frames(ui.style, &ui.metrics, (tile.size.width, tile.size.height));
+        found = (Button::ALL.into_iter().zip(frames))
+            .find(|&(_, frame)| contains(frame, local))
+            .map(|(button, _)| button);
     });
     found
+}
+
+/// Puts the buttons on the tile under the pointer and takes them off any other.
+pub(crate) fn hover(point: Option<NSPoint>) {
+    with_ui(|ui| show_buttons(ui, point));
+}
+
+fn show_buttons(ui: &mut Ui, point: Option<NSPoint>) {
+    let offset = point.and_then(|point| offset_at(ui, point));
+    if offset == ui.buttons.as_ref().map(|buttons| buttons.0) {
+        return;
+    }
+    if let Some((_, view)) = ui.buttons.take() {
+        view.removeFromSuperview();
+    }
+    let Some(offset) = offset else {
+        return;
+    };
+    let mtm = MainThreadMarker::new().expect("main thread");
+    let tile = &ui.tiles[offset].view;
+    let size = tile.frame().size;
+    let holder = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, size.width, size.height));
+    let frames = button_frames(ui.style, &ui.metrics, (size.width, size.height));
+    for (button, frame) in Button::ALL.into_iter().zip(frames) {
+        let side = frame.size.width;
+        let circle = NSView::initWithFrame(NSView::alloc(mtm), frame);
+        // Solid, so it reads on any thumbnail; red sets quit apart from close.
+        let fill = if button == Button::Quit {
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.8, 0.12, 0.1, 1.0)
+        } else {
+            NSColor::colorWithWhite_alpha(0.2, 1.0)
+        };
+        style_layer(&circle, side / 2.0, 1.0, &NSColor::whiteColor(), &fill);
+        let (name, description) = button.symbol();
+        let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str(name),
+            Some(&NSString::from_str(description)),
+        );
+        let inset = side * 0.25;
+        let glyph = rect(inset, inset, side - 2.0 * inset, side - 2.0 * inset);
+        let glyph = image_view(mtm, glyph, symbol.as_deref());
+        glyph.setContentTintColor(Some(&NSColor::whiteColor()));
+        circle.addSubview(&glyph);
+        holder.addSubview(&circle);
+    }
+    tile.addSubview(&holder);
+    ui.buttons = Some((offset, holder));
 }
 
 pub(crate) fn vertical(selected: usize, down: bool) -> usize {
@@ -632,6 +756,7 @@ pub(crate) fn set_thumbnail(id: u32, image: &CGImage) {
 pub(crate) fn hide() {
     with_ui(|ui| {
         ui.panel.orderOut(None);
+        ui.buttons = None;
         for tile in ui.tiles.drain(..) {
             tile.view.removeFromSuperview();
         }
@@ -708,9 +833,10 @@ fn create(mtm: MainThreadMarker) -> Ui {
     // SAFETY: NSVisualEffectView's designated initializer.
     let effect: Retained<Effect> = unsafe { msg_send![super(effect), initWithFrame: frame] };
     let options = NSTrackingAreaOptions::MouseMoved
+        | NSTrackingAreaOptions::MouseEnteredAndExited
         | NSTrackingAreaOptions::ActiveAlways
         | NSTrackingAreaOptions::InVisibleRect;
-    // SAFETY: the owner handles mouseMoved: and owns the area.
+    // SAFETY: the owner handles mouseMoved: and mouseExited: and owns the area.
     let area = unsafe {
         NSTrackingArea::initWithRect_options_owner_userInfo(
             NSTrackingArea::alloc(),
@@ -729,6 +855,7 @@ fn create(mtm: MainThreadMarker) -> Ui {
         effect,
         items: Vec::new(),
         tiles: Vec::new(),
+        buttons: None,
         selected: None,
         first: 0,
         thumb_height: 0.0,
@@ -808,6 +935,8 @@ fn current_layout(ui: &Ui) -> Layout {
 }
 
 fn rebuild(ui: &mut Ui, mtm: MainThreadMarker) {
+    // The old buttons leave with their tile.
+    let hovering = ui.buttons.take().is_some();
     for tile in ui.tiles.drain(..) {
         tile.view.removeFromSuperview();
     }
@@ -848,6 +977,10 @@ fn rebuild(ui: &mut Ui, mtm: MainThreadMarker) {
         show_name(ui);
     }
     ui.panel.invalidateShadow();
+    if hovering {
+        let point = ui.panel.convertPointFromScreen(NSEvent::mouseLocation());
+        show_buttons(ui, Some(point));
+    }
 }
 
 fn show_name(ui: &Ui) {
@@ -1202,6 +1335,35 @@ mod tests {
                         for tile in &result.tiles {
                             assert!(tile.y + tile.h <= result.size.1 - m.footer);
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn buttons_stay_inside_their_tile() {
+        for &style in Style::ALL {
+            for &size in Size::ALL {
+                let m = Metrics::new(style, size);
+                let tile = match style {
+                    Style::Titles => (m.min_width - 2.0 * m.padding, m.row),
+                    _ => (
+                        m.min_width + 2.0 * m.tile_padding,
+                        2.0 * m.tile_padding + m.header + m.min_image,
+                    ),
+                };
+                // The usual smallest tile, and one squeezed by a tiny screen.
+                for tile in [tile, (40.0, tile.1)] {
+                    let frames = button_frames(style, &m, tile);
+                    for frame in frames {
+                        let (x, y) = (frame.origin.x, frame.origin.y);
+                        assert!(frame.size.width > 0.0 && x >= 0.0 && y >= 0.0);
+                        assert!(x + frame.size.width <= tile.0, "{style:?} {size:?}");
+                        assert!(y + frame.size.height <= tile.1, "{style:?} {size:?}");
+                    }
+                    for pair in frames.windows(2) {
+                        assert!(pair[0].origin.x + pair[0].size.width <= pair[1].origin.x);
                     }
                 }
             }
