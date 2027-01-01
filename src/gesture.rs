@@ -29,7 +29,7 @@ const ASPECT: f64 = 1.6;
 /// Travel, in pad widths, that opens the switcher.
 const START: f64 = 0.03;
 /// Travel, in pad widths, per further step.
-const STEP: f64 = 0.05;
+const STEP: f64 = 0.15;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Output {
@@ -205,6 +205,15 @@ fn stop() {
     }
 }
 
+/// Drops a swipe whose lift may never arrive; a keyboard session is left alone. Main thread only.
+pub(crate) fn cancel() {
+    if let Some(mut live) = LIVE.get() {
+        hotkey::gesture_cancel(live.session);
+        live.recognizer.cancel();
+        LIVE.set(Some(live));
+    }
+}
+
 /// A command the swipe caused, with a haptic tap if it changes the selection.
 pub(crate) fn post(command: hotkey::Command) {
     DispatchQueue::main().exec_async(move || {
@@ -222,12 +231,10 @@ pub(crate) fn post(command: hotkey::Command) {
     });
 }
 
-/// (fingers touching, their mean position); None for an event that carries no touches.
-fn touches(event: &CGEvent) -> Option<(usize, (f64, f64))> {
+/// (fingers touching, their mean position, whether the touch set is empty, which counts as no
+/// fingers); None if the event has no NSEvent.
+fn touches(event: &CGEvent) -> Option<(usize, (f64, f64), bool)> {
     let all = NSEvent::eventWithCGEvent(event)?.allTouches();
-    if all.is_empty() {
-        return None;
-    }
     let (mut count, mut x, mut y) = (0, 0.0, 0.0);
     for touch in all.iter() {
         if !touch.isResting() && touch.phase().intersects(NSTouchPhase::Touching) {
@@ -236,23 +243,29 @@ fn touches(event: &CGEvent) -> Option<(usize, (f64, f64))> {
         }
     }
     let n = count.max(1) as f64;
-    Some((count, (x / n, y / n)))
+    Some((count, (x / n, y / n), all.is_empty()))
 }
 
 fn handle(event: &CGEvent) {
-    let (Some(mut live), Some((count, mean))) = (LIVE.get(), touches(event)) else {
+    let (Some(mut live), Some((count, mean, empty))) = (LIVE.get(), touches(event)) else {
         return;
     };
     match live.recognizer.feed(count, mean) {
         Some(Output::Open { forward }) => match hotkey::gesture_open(forward) {
-            Some(session) => live.session = session,
+            Some(session) => {
+                live.session = session;
+                crate::log("gesture open");
+            }
             None => live.recognizer.cancel(),
         },
         Some(Output::Step { forward }) if !hotkey::gesture_step(live.session, forward) => {
             live.recognizer.cancel();
         }
         Some(Output::Step { .. }) => {}
-        Some(Output::Commit) => hotkey::gesture_lift(live.session),
+        Some(Output::Commit) => {
+            crate::log(format!("gesture commit fingers={count} empty={empty}"));
+            hotkey::gesture_lift(live.session);
+        }
         None => {}
     }
     LIVE.set(Some(live));
@@ -272,11 +285,7 @@ unsafe extern "C-unwind" fn callback(
                 CGEvent::tap_enable(&tap.0, true);
                 TAP.set(Some(tap));
             }
-            if let Some(mut live) = LIVE.get() {
-                hotkey::gesture_cancel(live.session);
-                live.recognizer.cancel();
-                LIVE.set(Some(live));
-            }
+            cancel();
         } else if event_type.0 == GESTURE_EVENT {
             // SAFETY: CoreGraphics supplies a valid event for the callback duration.
             handle(unsafe { event.as_ref() });
@@ -330,10 +339,20 @@ mod tests {
     #[test]
     fn long_swipe_steps_and_reverses() {
         let mut recognizer = ready();
-        let events = [(3, 0.2), (3, 0.24), (3, 0.30), (3, 0.36), (3, 0.40)];
+        let events = [(3, 0.2), (3, 0.24), (3, 0.40), (3, 0.56), (3, 0.72)];
         assert_eq!(run(&mut recognizer, &events), [OPEN, NEXT, NEXT, NEXT]);
-        let back = [(3, 0.33), (3, 0.27), (0, 0.0)];
+        let back = [(3, 0.52), (3, 0.36), (0, 0.0)];
         assert_eq!(run(&mut recognizer, &back), [PREV, PREV, Commit]);
+    }
+
+    #[test]
+    fn single_flick_opens_without_stepping() {
+        // The longest flick seen: 0.27 of the pad's height.
+        let mut recognizer = Recognizer::new(3, true);
+        recognizer.feed(0, (0.0, 0.0));
+        let events = [0.80, 0.75, 0.65, 0.53].map(|y| recognizer.feed(3, (0.5, y)));
+        assert_eq!(events, [None, Some(OPEN), None, None]);
+        assert_eq!(recognizer.feed(0, (0.0, 0.0)), Some(Commit));
     }
 
     #[test]

@@ -32,6 +32,8 @@ use objc2_app_kit::{
     NSVariableStatusItemLength, NSWindowDelegate, NSWorkspace,
     NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceApplicationKey,
     NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
+    NSWorkspaceScreensDidSleepNotification, NSWorkspaceSessionDidResignActiveNotification,
+    NSWorkspaceWillSleepNotification,
 };
 use objc2_application_services::{
     AXError, AXIsProcessTrusted, AXIsProcessTrustedWithOptions, AXUIElement,
@@ -43,7 +45,8 @@ use objc2_core_graphics::{
     CGRequestScreenCaptureAccess, CGWarpMouseCursorPosition,
 };
 use objc2_foundation::{
-    NSArray, NSData, NSNotification, NSPoint, NSProcessInfo, NSSize, NSString, NSURL,
+    NSArray, NSData, NSDistributedNotificationCenter, NSNotification,
+    NSNotificationSuspensionBehavior, NSPoint, NSProcessInfo, NSSize, NSString, NSURL, ns_string,
 };
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 use panel::Style;
@@ -185,6 +188,11 @@ define_class!(
         #[unsafe(method(frontChanged:))]
         fn front_changed(&self, _notification: &NSNotification) {
             autoreleasepool(|_| refresh_blocked());
+        }
+
+        #[unsafe(method(swipeInterrupted:))]
+        fn swipe_interrupted(&self, _notification: &NSNotification) {
+            autoreleasepool(|_| gesture::cancel());
         }
 
         #[unsafe(method(appTerminated:))]
@@ -669,11 +677,32 @@ fn observe_apps(target: &MenuTarget) {
                 sel!(appTerminated:),
                 NSWorkspaceDidTerminateApplicationNotification,
             ),
+            (sel!(swipeInterrupted:), NSWorkspaceWillSleepNotification),
+            (
+                sel!(swipeInterrupted:),
+                NSWorkspaceScreensDidSleepNotification,
+            ),
+            (
+                sel!(swipeInterrupted:),
+                NSWorkspaceSessionDidResignActiveNotification,
+            ),
         ]
     };
     for (selector, name) in observed {
-        // SAFETY: the target implements both selectors and lives as long as the app.
+        // SAFETY: the target implements the selectors and lives as long as the app.
         unsafe { center.addObserver_selector_name_object(target, selector, Some(name), None) };
+    }
+    // A plain screen lock posts only this. Delivered at once: rustab is normally inactive.
+    // SAFETY: the target implements the selector and lives as long as the app.
+    unsafe {
+        NSDistributedNotificationCenter::defaultCenter()
+            .addObserver_selector_name_object_suspensionBehavior(
+                target,
+                sel!(swipeInterrupted:),
+                Some(ns_string!("com.apple.screenIsLocked")),
+                None,
+                NSNotificationSuspensionBehavior::DeliverImmediately,
+            );
     }
 }
 
