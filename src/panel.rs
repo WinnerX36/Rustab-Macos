@@ -55,6 +55,8 @@ macro_rules! choice {
     };
 }
 
+pub(crate) use choice;
+
 choice!(Style, Thumbnails,
     Thumbnails = "Thumbnails", "Thumbnails";
     AppIcons = "App Icons", "App Icons";
@@ -333,7 +335,8 @@ fn title_layout(
 
 struct Item {
     title: String,
-    minimized: bool,
+    /// Spoken after the title.
+    state: &'static str,
     /// Draw the minimized badge.
     badge: bool,
     size: (f64, f64),
@@ -406,7 +409,15 @@ pub(crate) fn show(windows: &[Window], selected: Option<usize>, options: Options
         .iter()
         .map(|window| Item {
             title: title_text(&window.app_name, &window.title, options.title_text),
-            minimized: window.minimized,
+            state: if window.id == 0 {
+                ", no window"
+            } else if window.minimized {
+                ", minimized"
+            } else if window.hidden {
+                ", hidden"
+            } else {
+                ""
+            },
             badge: window.minimized && options.status_icons,
             size: window.size,
             icon: NSRunningApplication::runningApplicationWithProcessIdentifier(window.pid)
@@ -435,7 +446,7 @@ pub(crate) fn show(windows: &[Window], selected: Option<usize>, options: Options
         .iter()
         .filter(|_| style == Style::Thumbnails)
         .enumerate()
-        .filter(|(_, window)| !window.minimized)
+        .filter(|(_, window)| !window.minimized && window.id != 0)
         .map(|(index, window)| {
             let thumb = thumb_width(window.size, ui.thumb_height, &ui.metrics);
             let (w, h) = fit(window.size, (thumb, ui.thumb_height));
@@ -619,10 +630,10 @@ fn apply_theme(
     dark
 }
 
-/// Visible frame and backing scale of the screen under the pointer, else the main screen.
-fn screen(mtm: MainThreadMarker) -> Option<(NSRect, f64)> {
+/// The screen the switcher opens on: the one under the pointer, else the main screen.
+pub(crate) fn target_screen(mtm: MainThreadMarker) -> Option<Retained<NSScreen>> {
     let point = NSEvent::mouseLocation();
-    let screen = NSScreen::screens(mtm)
+    NSScreen::screens(mtm)
         .to_vec()
         .into_iter()
         .find(|screen| {
@@ -632,8 +643,12 @@ fn screen(mtm: MainThreadMarker) -> Option<(NSRect, f64)> {
                 && point.y >= frame.origin.y
                 && point.y < frame.origin.y + frame.size.height
         })
-        .or_else(|| NSScreen::mainScreen(mtm))?;
-    Some((screen.visibleFrame(), screen.backingScaleFactor()))
+        .or_else(|| NSScreen::mainScreen(mtm))
+}
+
+/// Visible frame and backing scale of that screen.
+fn screen(mtm: MainThreadMarker) -> Option<(NSRect, f64)> {
+    target_screen(mtm).map(|screen| (screen.visibleFrame(), screen.backingScaleFactor()))
 }
 
 fn current_layout(ui: &Ui) -> Layout {
@@ -845,9 +860,11 @@ fn create_tile(mtm: MainThreadMarker, ui: &Ui, item: &Item, frame: NSRect) -> Ti
         view.addSubview(&badge);
     }
 
-    let state = if item.minimized { ", minimized" } else { "" };
     view.setAccessibilityElement(true);
-    view.setAccessibilityLabel(Some(&NSString::from_str(&format!("{}{state}", item.title))));
+    view.setAccessibilityLabel(Some(&NSString::from_str(&format!(
+        "{}{}",
+        item.title, item.state
+    ))));
 
     Tile { view, picture }
 }

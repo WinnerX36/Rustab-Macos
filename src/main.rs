@@ -1,6 +1,7 @@
 mod capture;
 mod hotkey;
 mod keys;
+mod listing;
 mod panel;
 mod settings;
 mod windows;
@@ -18,8 +19,10 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{AllocAnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationDelegate, NSButton, NSControlStateValueOff, NSControlStateValueOn,
-    NSEvent, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSPopUpButton, NSStatusBar, NSStatusItem,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSButton,
+    NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate, NSEvent, NSImage,
+    NSMenu, NSMenuDelegate, NSMenuItem, NSOpenSavePanelDelegate, NSPopUpButton, NSScreen,
+    NSStatusBar, NSStatusItem, NSTextDelegate, NSTextView, NSTextViewDelegate,
     NSVariableStatusItemLength, NSWorkspace,
 };
 use objc2_application_services::{
@@ -28,7 +31,7 @@ use objc2_application_services::{
 };
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFType};
 use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
-use objc2_foundation::{NSArray, NSData, NSProcessInfo, NSSize, NSString, NSURL};
+use objc2_foundation::{NSArray, NSData, NSNotification, NSProcessInfo, NSSize, NSString, NSURL};
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 use panel::Style;
 use settings::Options;
@@ -82,7 +85,7 @@ define_class!(
 
         #[unsafe(method(openSettings:))]
         fn open_settings(&self, _sender: Option<&AnyObject>) {
-            settings::open(self);
+            settings::open(self, ProtocolObject::from_ref(self));
         }
 
         #[unsafe(method(setChoice:))]
@@ -94,10 +97,48 @@ define_class!(
         fn set_status_icons(&self, sender: &NSButton) {
             settings::set_status_icons(sender);
         }
+
+        #[unsafe(method(setOnePerApp:))]
+        fn set_one_per_app(&self, sender: &NSButton) {
+            settings::set_one_per_app(sender);
+        }
+
+        #[unsafe(method(addApps:))]
+        fn add_apps(&self, _sender: Option<&AnyObject>) {
+            settings::add_apps(ProtocolObject::from_ref(self));
+        }
     }
 
     // SAFETY: NSObjectProtocol has no safety requirements.
     unsafe impl NSObjectProtocol for MenuTarget {}
+
+    // SAFETY: the method matches the optional NSTextDelegate signature.
+    unsafe impl NSTextDelegate for MenuTarget {
+        #[unsafe(method(textDidChange:))]
+        fn text_did_change(&self, _notification: &NSNotification) {
+            settings::save_exceptions();
+        }
+    }
+
+    // SAFETY: NSControlTextEditingDelegate has no required methods.
+    unsafe impl NSControlTextEditingDelegate for MenuTarget {}
+
+    // SAFETY: the method matches the optional NSTextViewDelegate signature.
+    unsafe impl NSTextViewDelegate for MenuTarget {
+        #[unsafe(method(textView:doCommandBySelector:))]
+        fn do_command(&self, view: &NSTextView, command: Sel) -> bool {
+            settings::text_command(view, command)
+        }
+    }
+
+    // SAFETY: the method matches the optional NSOpenSavePanelDelegate signature.
+    unsafe impl NSOpenSavePanelDelegate for MenuTarget {
+        #[unsafe(method(panel:shouldEnableURL:))]
+        fn enable_url(&self, _panel: &AnyObject, url: &NSURL) -> bool {
+            url.path()
+                .is_some_and(|path| settings::in_applications(&path.to_string()))
+        }
+    }
 
     // SAFETY: the method matches the optional NSMenuDelegate signature.
     unsafe impl NSMenuDelegate for MenuTarget {
@@ -128,6 +169,7 @@ fn main() {
     let app = NSApplication::sharedApplication(mtm);
     // Both must stay alive: the menu item does not retain its target.
     let menu_bar = menu_bar(mtm);
+    app.setMainMenu(Some(&edit_menu(mtm)));
     // The delegate is held weakly; `menu_bar` keeps it alive past `app.run()`.
     app.setDelegate(Some(ProtocolObject::from_ref(&*menu_bar.1)));
 
@@ -165,7 +207,7 @@ fn start_trusted() {
     hotkey::start();
     DispatchQueue::main().exec_async(|| {
         autoreleasepool(|_| {
-            windows::list();
+            windows::list(windows::Needs::default());
             panel::warm_up();
         });
     });
@@ -184,6 +226,28 @@ fn menu_item(mtm: MainThreadMarker, title: &str, action: Option<Sel>) -> Retaine
             &NSString::from_str(""),
         )
     }
+}
+
+/// Never drawn for an accessory app; it makes the usual editing shortcuts work in Settings.
+fn edit_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
+    let edit = NSMenu::new(mtm);
+    for (title, action, key) in [
+        ("Undo", sel!(undo:), "z"),
+        ("Redo", sel!(redo:), "Z"),
+        ("Cut", sel!(cut:), "x"),
+        ("Copy", sel!(copy:), "c"),
+        ("Paste", sel!(paste:), "v"),
+        ("Select All", sel!(selectAll:), "a"),
+    ] {
+        let item = menu_item(mtm, title, Some(action));
+        item.setKeyEquivalent(&NSString::from_str(key));
+        edit.addItem(&item);
+    }
+    let holder = menu_item(mtm, "Edit", None);
+    holder.setSubmenu(Some(&edit));
+    let menu = NSMenu::new(mtm);
+    menu.addItem(&holder);
+    menu
 }
 
 fn menu_bar(mtm: MainThreadMarker) -> (Retained<NSStatusItem>, Retained<MenuTarget>) {
@@ -373,6 +437,23 @@ fn prompt_trust() -> bool {
     unsafe { AXIsProcessTrustedWithOptions(Some(options.as_opaque())) }
 }
 
+fn mark_other_screens(list: &mut [Window]) {
+    let mtm = MainThreadMarker::new().expect("main thread");
+    let frame = |screen: &NSScreen| {
+        let f = screen.frame();
+        (f.origin.x, f.origin.y, f.size.width, f.size.height)
+    };
+    let screens: Vec<_> = NSScreen::screens(mtm).iter().map(|s| frame(&s)).collect();
+    let (Some(primary), Some(target)) = (screens.first(), panel::target_screen(mtm)) else {
+        return;
+    };
+    for window in list {
+        window.info.other_screen = window.info.center.is_some_and(|center| {
+            listing::on_other_screen(center, primary.3, &screens, frame(&target))
+        });
+    }
+}
+
 pub(crate) fn dispatch(command: Command) {
     // Release AppKit objects now; an idle agent app may not drain its pool for a long time.
     autoreleasepool(|_| match command {
@@ -399,6 +480,10 @@ pub(crate) fn dispatch(command: Command) {
 }
 
 fn remember(id: u32) {
+    // An app without a window has no ID.
+    if id == 0 {
+        return;
+    }
     let mut recent = RECENT.take();
     windows::remember(&mut recent, id);
     RECENT.set(recent);
@@ -428,29 +513,40 @@ fn step(forward: bool) {
         return;
     }
 
-    let mut list = windows::list();
+    let rules = settings::rules();
+    let mut list = windows::list(rules.needs());
     let other = list.iter().filter(|window| window.other_space).count();
     log(format!(
         "list count={} other_space={other} elapsed_ms={:.2}",
         list.len(),
         started.elapsed().as_secs_f64() * 1000.0
     ));
-    let front = NSWorkspace::sharedWorkspace()
-        .frontmostApplication()
+    let front_app = NSWorkspace::sharedWorkspace().frontmostApplication();
+    let front = front_app.as_ref().map(|app| app.processIdentifier());
+    // An app that is never listed, such as rustab itself, must not decide what "active" means.
+    let active = front_app
+        .filter(|app| app.activationPolicy() == NSApplicationActivationPolicy::Regular)
         .map(|app| app.processIdentifier());
+    // Decided on the whole list: the front window is recorded even when it is filtered out.
     let first_is_frontmost = list.first().is_some_and(|window| {
-        !window.minimized && !window.other_space && Some(window.pid) == front
+        !window.minimized && !window.hidden && !window.other_space && Some(window.pid) == front
     });
     if first_is_frontmost {
         remember(list[0].id);
     }
-    // Other-Space windows are one contiguous run.
-    if let Some(start) = list.iter().position(|window| window.other_space) {
-        let recent = RECENT.take();
-        windows::sort_recent(&mut list[start..start + other], &recent, |window| window.id);
-        RECENT.set(recent);
+    if rules.screens == listing::Screens::Current {
+        mark_other_screens(&mut list);
     }
-    let selected = windows::initial_selection(list.len(), forward, first_is_frontmost);
+    let infos: Vec<&windows::Info> = list.iter().map(|window| &window.info).collect();
+    let recent = RECENT.take();
+    let (shown, selected) =
+        listing::arrange(&infos, &rules, active, first_is_frontmost, &recent, forward);
+    RECENT.set(recent);
+    let mut entries: Vec<Option<Window>> = list.into_iter().map(Some).collect();
+    let list: Vec<Window> = shown
+        .into_iter()
+        .filter_map(|i| entries[i].take())
+        .collect();
     if !list.is_empty() {
         let requests = panel::show(&list, selected, Options::load());
         log(format!(
