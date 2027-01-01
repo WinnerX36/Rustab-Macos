@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+
+cargo build --release
+
+APP="rustab.app"
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS"
+cp target/release/rustab "$APP/Contents/MacOS/rustab"
+cp Info.plist "$APP/Contents/Info.plist"
+
+if security find-identity -p codesigning 2>/dev/null | grep -q "rustab-dev"; then
+    codesign --force --sign "rustab-dev" "$APP"
+else
+    echo "Notice: codesigning identity 'rustab-dev' not found; using ad-hoc signing."
+    echo "Notice: Accessibility must be granted again after each rebuild."
+    codesign --force --sign - "$APP"
+fi
+
+codesign --verify --strict --verbose=2 "$APP"
