@@ -95,7 +95,12 @@ pub(crate) fn follow(window: Option<&Info>, fade: bool) {
     }
 }
 
-fn take(target: Target, generation: u64) {
+fn take(mut target: Target, generation: u64) {
+    if let Some(image) = capture::cached(target.id) {
+        show(target, &image, generation);
+        // The fresh one replaces it without fading again.
+        target.fade = false;
+    }
     let mtm = MainThreadMarker::new().expect("main thread");
     let (x, y, w, h) = target.frame;
     let (cx, cy) = (x + w / 2.0, y + h / 2.0);
@@ -110,9 +115,9 @@ fn take(target: Target, generation: u64) {
         .map_or(1.0, |screen| screen.backingScaleFactor());
     let pixels = |points: f64| (points * scale).round().max(1.0) as usize;
     capture::one(
-        (target.id, pixels(w), pixels(h)),
+        vec![(target.id, pixels(w), pixels(h))],
         move || current(generation),
-        move |image| {
+        move |_, image| {
             let Some(image) = image else {
                 return;
             };

@@ -6,47 +6,47 @@ use crate::panel::choice;
 use crate::windows::{self, Info, Needs};
 
 choice!(Apps, All,
-    All = "all", "ทุกแอป";
-    Active = "active", "เฉพาะแอปที่ใช้อยู่";
-    Others = "others", "ทุกแอปยกเว้นที่ใช้อยู่";
+    All = "all", "ทุกแอป", "All apps";
+    Active = "active", "เฉพาะแอปที่ใช้อยู่", "Active app only";
+    Others = "others", "ทุกแอปยกเว้นที่ใช้อยู่", "All but the active app";
 );
 choice!(Spaces, All,
-    All = "all", "ทุก Space";
-    Showing = "showing", "เฉพาะ Space ที่เห็นอยู่";
-    Hidden = "hidden", "เฉพาะ Space ที่ไม่ได้แสดง";
+    All = "all", "ทุก Space", "All Spaces";
+    Showing = "showing", "เฉพาะ Space ที่เห็นอยู่", "Visible Spaces only";
+    Hidden = "hidden", "เฉพาะ Space ที่ไม่ได้แสดง", "Hidden Spaces only";
 );
 choice!(Screens, All,
-    All = "all", "ทุกจอ";
-    Current = "current", "เฉพาะจอที่ตัวสลับขึ้น";
+    All = "all", "ทุกจอ", "All screens";
+    Current = "current", "เฉพาะจอที่ตัวสลับขึ้น", "Switcher's screen only";
 );
 choice!(Minimized, End,
-    End = "end", "ไว้ท้ายสุด";
-    Normal = "normal", "เรียงตามปกติ";
-    Hide = "hide", "ไม่แสดง";
+    End = "end", "ไว้ท้ายสุด", "At the end";
+    Normal = "normal", "เรียงตามปกติ", "In normal order";
+    Hide = "hide", "ไม่แสดง", "Hide";
 );
 choice!(Hidden, Hide,
-    Hide = "hide", "ไม่แสดง";
-    End = "end", "ไว้ท้ายสุด";
-    Normal = "normal", "เรียงตามปกติ";
+    Hide = "hide", "ไม่แสดง", "Hide";
+    End = "end", "ไว้ท้ายสุด", "At the end";
+    Normal = "normal", "เรียงตามปกติ", "In normal order";
 );
 choice!(FullScreen, Show,
-    Show = "show", "แสดง";
-    Hide = "hide", "ไม่แสดง";
+    Show = "show", "แสดง", "Show";
+    Hide = "hide", "ไม่แสดง", "Hide";
 );
 choice!(Windowless, Hide,
-    Hide = "hide", "ไม่แสดง";
-    End = "end", "ไว้ท้ายสุด";
+    Hide = "hide", "ไม่แสดง", "Hide";
+    End = "end", "ไว้ท้ายสุด", "At the end";
 );
 choice!(MovePointer, Never,
-    Never = "never", "ไม่ย้าย";
-    Always = "always", "ย้ายทุกครั้ง";
-    OtherScreen = "otherscreen", "เมื่ออยู่คนละจอ";
+    Never = "never", "ไม่ย้าย", "Don't move";
+    Always = "always", "ย้ายทุกครั้ง", "Always";
+    OtherScreen = "otherscreen", "เมื่ออยู่คนละจอ", "When on another screen";
 );
 choice!(Order, Recent,
-    Recent = "recent", "ใช้ล่าสุด";
-    Newest = "newest", "หน้าต่างใหม่สุด";
-    Alphabetical = "alphabetical", "ตัวอักษร";
-    Space = "space", "ลำดับ Space";
+    Recent = "recent", "ใช้ล่าสุด", "Recently used";
+    Newest = "newest", "หน้าต่างใหม่สุด", "Newest window";
+    Alphabetical = "alphabetical", "ตัวอักษร", "Alphabetical";
+    Space = "space", "ลำดับ Space", "Space order";
 );
 
 #[derive(Clone)]

@@ -1,30 +1,39 @@
 //! Stored options and the Settings window.
 
 use std::cell::Cell;
+use std::io::Read;
 
-use objc2::rc::Retained;
+use dispatch2::DispatchQueue;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityAnnouncementKey,
     NSAccessibilityAnnouncementRequestedNotification, NSAccessibilityPostNotificationWithUserInfo,
-    NSApplication, NSBackingStoreType, NSBorderType, NSButton, NSColor, NSControlStateValueOff,
-    NSControlStateValueOn, NSFont, NSModalResponseOK, NSOpenPanel, NSOpenSavePanelDelegate,
-    NSPanel, NSPopUpButton, NSScrollView, NSTabView, NSTabViewItem, NSTextAlignment, NSTextField,
-    NSTextView, NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAlert, NSAlertSecondButtonReturn, NSApplication, NSBackingStoreType, NSBorderType, NSButton,
+    NSColor, NSControlStateValueOff, NSControlStateValueOn, NSFont, NSModalResponseOK, NSOpenPanel,
+    NSOpenSavePanelDelegate, NSPanel, NSPopUpButton, NSSavePanel, NSScrollView, NSTabView,
+    NSTabViewItem, NSTextAlignment, NSTextField, NSTextView, NSView, NSWindowCollectionBehavior,
+    NSWindowStyleMask,
 };
+use objc2_core_foundation::CFBoolean;
 use objc2_foundation::{
-    NSArray, NSBundle, NSDictionary, NSNumber, NSRect, NSSize, NSString, NSURL, NSUserDefaults,
+    NSArray, NSBundle, NSData, NSDictionary, NSLocale, NSNumber, NSPropertyListFormat,
+    NSPropertyListReadOptions, NSPropertyListSerialization, NSRect, NSSize, NSString, NSURL,
+    NSUserDefaults,
 };
+use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
-use crate::MenuTarget;
 use crate::hotkey::{Config, Release, Set};
 use crate::keys::{self, ACTIONS, Bindings, Shortcut};
 use crate::listing::{
     self, Apps, FullScreen, Hidden, Minimized, MovePointer, Order, Rules, Screens, Spaces,
     Windowless,
 };
-use crate::panel::{Delay, ShowOn, Size, Style, Theme, TitleText, Truncation, rect};
+use crate::panel::{
+    Delay, Language, MenuIcon, ShowOn, Size, Style, Theme, TitleText, Truncation, rect,
+};
+use crate::{MenuTarget, tr};
 
 const STYLE_KEY: &str = "style";
 const SIZE_KEY: &str = "size";
@@ -53,36 +62,146 @@ const MAX_SETS: usize = 9;
 const KEY_ESCAPE: u16 = 53;
 const KEY_BACKSPACE: u16 = 51;
 /// (label, key, default) of the checkboxes on the keys tab; the tag is the index.
-const TOGGLES: [(&str, &str, bool); 6] = [
-    ("ปุ่มลูกศรเลื่อนตัวเลือก", "arrows", true),
-    ("ปุ่ม H J K L แบบ vim (H จะไม่ซ่อนแอป)", "vim", false),
-    ("ปุ่มคำสั่งหน้าต่าง, Return, Space", "actionKeys", true),
-    ("ปุ่มค้นหา", "searchKey", true),
-    ("ชี้เมาส์เพื่อเลือก", "mouseHover", false),
-    ("คลิกเมาส์เพื่อสลับ", "mouseClick", true),
+const TOGGLES: [((&str, &str), &str, bool); 6] = [
+    (
+        ("ปุ่มลูกศรเลื่อนตัวเลือก", "Arrow keys move the selection"),
+        "arrows",
+        true,
+    ),
+    (
+        (
+            "ปุ่ม H J K L แบบ vim (H จะไม่ซ่อนแอป)",
+            "Vim keys H J K L (H won't hide)",
+        ),
+        "vim",
+        false,
+    ),
+    (
+        (
+            "ปุ่มคำสั่งหน้าต่าง, Return, Space",
+            "Window action keys, Return, Space",
+        ),
+        "actionKeys",
+        true,
+    ),
+    (("ปุ่มค้นหา", "Search key"), "searchKey", true),
+    (("ชี้เมาส์เพื่อเลือก", "Hover to select"), "mouseHover", false),
+    (("คลิกเมาส์เพื่อสลับ", "Click to switch"), "mouseClick", true),
 ];
 /// More checkboxes: (label, key, default), in the order of `Options::load`. The first is on the
 /// display tab, the last two as well, the rest on the look tab.
-const FLAGS: [(&str, &str, bool); 9] = [
-    ("ค่อย ๆ จางเมื่อปิด", "fadeOut", false),
-    ("เลข Space", "spaceNumbers", true),
-    ("ไอคอนเต็มจอ", "fullScreenIcon", true),
-    ("ไอคอนแอปที่ซ่อน", "hiddenIcon", true),
-    ("ไอคอนแอปไม่มีหน้าต่าง", "windowlessIcon", true),
-    ("ป้ายแจ้งเตือนจาก Dock", "appBadges", true),
-    ("ปุ่มบนรายการเมื่อชี้เมาส์", "tileButtons", true),
-    ("ดูตัวอย่างหน้าต่างที่เลือก", "preview", false),
-    ("ค่อยๆ แสดงตัวอย่าง", "previewFade", true),
+const FLAGS: [((&str, &str), &str, bool); 10] = [
+    (("ค่อย ๆ จางเมื่อปิด", "Fade out on close"), "fadeOut", false),
+    (("เลข Space", "Space number"), "spaceNumbers", true),
+    (("ไอคอนเต็มจอ", "Full-screen icon"), "fullScreenIcon", true),
+    (("ไอคอนแอปที่ซ่อน", "Hidden app icon"), "hiddenIcon", true),
+    (
+        ("ไอคอนแอปไม่มีหน้าต่าง", "No-window app icon"),
+        "windowlessIcon",
+        true,
+    ),
+    (
+        ("ป้ายแจ้งเตือนจาก Dock", "Dock notification badges"),
+        "appBadges",
+        true,
+    ),
+    (
+        ("ปุ่มบนรายการเมื่อชี้เมาส์", "Buttons on hovered window"),
+        "tileButtons",
+        true,
+    ),
+    (
+        ("ดูตัวอย่างหน้าต่างที่เลือก", "Preview the selected window"),
+        "preview",
+        false,
+    ),
+    (
+        ("ค่อยๆ แสดงตัวอย่าง", "Fade in the preview"),
+        "previewFade",
+        true,
+    ),
+    (
+        (
+            "จับภาพเบื้องหลัง (ใช้พลังงานมากขึ้น)",
+            "Capture in background (uses more power)",
+        ),
+        "backgroundCapture",
+        false,
+    ),
 ];
+/// The flag of the General tab, last in `FLAGS`.
+const BACKGROUND_FLAG: usize = 9;
 /// Where the flags of the display tab start again in `FLAGS`.
 const DISPLAY_FLAGS: usize = 7;
 /// Popup tags on the keys tab.
 const SET_TAG: usize = 100;
-const GENERAL: &str = "ตามแท็บหน้าต่าง";
-const RECORD_PROMPT: &str = "กดปุ่มที่ต้องการ…";
+fn general() -> &'static str {
+    tr("ตามแท็บหน้าต่าง", "As in Windows tab")
+}
+fn record_prompt() -> &'static str {
+    tr("กดปุ่มที่ต้องการ…", "Press a key…")
+}
 /// Popups on the first tab, then on the second; the rest of `rows` are on the display tab.
 const LOOK_ROWS: usize = 5;
 const LIST_ROWS: usize = 8;
+const DISPLAY_ROWS: usize = 3;
+const MENU_ICON_KEY: &str = "menuIcon";
+const LANGUAGE_KEY: &str = "language";
+/// Far above any real settings file.
+const MAX_IMPORT: usize = 1 << 20;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Text,
+    Bool,
+}
+
+/// Every stored option: what export, import and reset cover.
+const KEYS: [(&str, Kind); 40] = {
+    use Kind::{Bool, Text};
+    [
+        (STYLE_KEY, Text),
+        (SIZE_KEY, Text),
+        (THEME_KEY, Text),
+        (TITLE_KEY, Text),
+        (TRUNCATION_KEY, Text),
+        (STATUS_KEY, Bool),
+        (SHOW_ON_KEY, Text),
+        (DELAY_KEY, Text),
+        (APPS_KEY, Text),
+        (SPACES_KEY, Text),
+        (SCREENS_KEY, Text),
+        (MINIMIZED_KEY, Text),
+        (HIDDEN_KEY, Text),
+        (FULL_SCREEN_KEY, Text),
+        (WINDOWLESS_KEY, Text),
+        (ORDER_KEY, Text),
+        (ONE_PER_APP_KEY, Bool),
+        (EXCEPTIONS_KEY, Text),
+        (SETS_KEY, Text),
+        (DISABLED_KEY, Text),
+        (SESSION_KEYS_KEY, Text),
+        (MOVE_POINTER_KEY, Text),
+        (MENU_ICON_KEY, Text),
+        (LANGUAGE_KEY, Text),
+        (TOGGLES[0].1, Bool),
+        (TOGGLES[1].1, Bool),
+        (TOGGLES[2].1, Bool),
+        (TOGGLES[3].1, Bool),
+        (TOGGLES[4].1, Bool),
+        (TOGGLES[5].1, Bool),
+        (FLAGS[0].1, Bool),
+        (FLAGS[1].1, Bool),
+        (FLAGS[2].1, Bool),
+        (FLAGS[3].1, Bool),
+        (FLAGS[4].1, Bool),
+        (FLAGS[5].1, Bool),
+        (FLAGS[6].1, Bool),
+        (FLAGS[7].1, Bool),
+        (FLAGS[8].1, Bool),
+        (FLAGS[9].1, Bool),
+    ]
+};
 
 fn string(key: &str) -> Option<String> {
     NSUserDefaults::standardUserDefaults()
@@ -141,13 +260,13 @@ impl SetPref {
 fn refusal(sets: &[SetPref], index: usize, shortcut: Shortcut) -> Option<&'static str> {
     let hold = shortcut.hold;
     if !(hold.command || hold.option || hold.control) || shortcut.key == KEY_ESCAPE {
-        Some("ต้องมี ⌘ ⌥ หรือ ⌃ ร่วมด้วย")
+        Some(tr("ต้องมี ⌘ ⌥ หรือ ⌃ ร่วมด้วย", "Needs ⌘, ⌥ or ⌃"))
     } else if sets
         .iter()
         .enumerate()
         .any(|(other, set)| other != index && set.shortcut == shortcut)
     {
-        Some("ปุ่มลัดนี้ซ้ำกับชุดอื่น")
+        Some(tr("ปุ่มลัดนี้ซ้ำกับชุดอื่น", "Another set uses this shortcut"))
     } else {
         None
     }
@@ -281,6 +400,7 @@ pub(crate) struct Options {
     pub(crate) tile_buttons: bool,
     pub(crate) preview: bool,
     pub(crate) preview_fade: bool,
+    pub(crate) background_capture: bool,
 }
 
 impl Options {
@@ -300,6 +420,7 @@ impl Options {
             tile_buttons,
             preview,
             preview_fade,
+            background_capture,
         ] = FLAGS.map(|(_, key, default)| flag(key, default));
         Options {
             show_on: ShowOn::from_name(string(SHOW_ON_KEY).as_deref()),
@@ -314,6 +435,7 @@ impl Options {
             tile_buttons,
             preview,
             preview_fade,
+            background_capture,
             style: Style::from_name(string(STYLE_KEY).as_deref()),
             size: Size::from_name(string(SIZE_KEY).as_deref()),
             theme: Theme::from_name(string(THEME_KEY).as_deref()),
@@ -332,9 +454,9 @@ struct Row {
     current: usize,
 }
 
-fn rows(options: Options, rules: &Rules) -> [Row; 16] {
+fn rows(options: Options, rules: &Rules) -> [Row; 18] {
     macro_rules! row {
-        ($label:literal, $key:ident, $kind:ident, $value:expr) => {
+        ($label:expr, $key:ident, $kind:ident, $value:expr) => {
             Row {
                 label: $label,
                 key: $key,
@@ -344,32 +466,77 @@ fn rows(options: Options, rules: &Rules) -> [Row; 16] {
         };
     }
     [
-        row!("แบบ", STYLE_KEY, Style, options.style),
-        row!("ขนาด", SIZE_KEY, Size, options.size),
-        row!("ธีม", THEME_KEY, Theme, options.theme),
-        row!("ชื่อที่แสดง", TITLE_KEY, TitleText, options.title_text),
-        row!("ตัดชื่อยาว", TRUNCATION_KEY, Truncation, options.truncation),
-        row!("แอป", APPS_KEY, Apps, rules.apps),
-        row!("Space", SPACES_KEY, Spaces, rules.spaces),
-        row!("จอ", SCREENS_KEY, Screens, rules.screens),
-        row!("หน้าต่างที่ย่อ", MINIMIZED_KEY, Minimized, rules.minimized),
-        row!("แอปที่ซ่อน", HIDDEN_KEY, Hidden, rules.hidden),
-        row!("เต็มจอ", FULL_SCREEN_KEY, FullScreen, rules.full_screen),
-        row!("แอปไม่มีหน้าต่าง", WINDOWLESS_KEY, Windowless, rules.windowless),
-        row!("เรียงตาม", ORDER_KEY, Order, rules.order),
-        row!("แสดงที่", SHOW_ON_KEY, ShowOn, options.show_on),
-        row!("หน่วงก่อนแสดง", DELAY_KEY, Delay, options.delay),
+        row!(tr("แบบ", "Style"), STYLE_KEY, Style, options.style),
+        row!(tr("ขนาด", "Size"), SIZE_KEY, Size, options.size),
+        row!(tr("ธีม", "Theme"), THEME_KEY, Theme, options.theme),
         row!(
-            "ย้ายตัวชี้เมาส์",
+            tr("ชื่อที่แสดง", "Title shows"),
+            TITLE_KEY,
+            TitleText,
+            options.title_text
+        ),
+        row!(
+            tr("ตัดชื่อยาว", "Truncate"),
+            TRUNCATION_KEY,
+            Truncation,
+            options.truncation
+        ),
+        row!(tr("แอป", "Apps"), APPS_KEY, Apps, rules.apps),
+        row!("Space", SPACES_KEY, Spaces, rules.spaces),
+        row!(tr("จอ", "Screens"), SCREENS_KEY, Screens, rules.screens),
+        row!(
+            tr("หน้าต่างที่ย่อ", "Minimized"),
+            MINIMIZED_KEY,
+            Minimized,
+            rules.minimized
+        ),
+        row!(
+            tr("แอปที่ซ่อน", "Hidden apps"),
+            HIDDEN_KEY,
+            Hidden,
+            rules.hidden
+        ),
+        row!(
+            tr("เต็มจอ", "Full screen"),
+            FULL_SCREEN_KEY,
+            FullScreen,
+            rules.full_screen
+        ),
+        row!(
+            tr("แอปไม่มีหน้าต่าง", "No-window apps"),
+            WINDOWLESS_KEY,
+            Windowless,
+            rules.windowless
+        ),
+        row!(tr("เรียงตาม", "Sort by"), ORDER_KEY, Order, rules.order),
+        row!(tr("แสดงที่", "Show on"), SHOW_ON_KEY, ShowOn, options.show_on),
+        row!(
+            tr("หน่วงก่อนแสดง", "Show delay"),
+            DELAY_KEY,
+            Delay,
+            options.delay
+        ),
+        row!(
+            tr("ย้ายตัวชี้เมาส์", "Move pointer"),
             MOVE_POINTER_KEY,
             MovePointer,
             options.move_pointer
         ),
+        row!(
+            tr("ไอคอนแถบเมนู", "Menu bar icon"),
+            MENU_ICON_KEY,
+            MenuIcon,
+            menu_icon()
+        ),
+        row!(tr("ภาษา", "Language"), LANGUAGE_KEY, Language, language()),
     ]
 }
 
 struct Controls {
     window: Retained<NSPanel>,
+    tabs: Retained<NSTabView>,
+    login: Retained<NSButton>,
+    login_hint: Retained<NSTextField>,
     popups: Vec<Retained<NSPopUpButton>>,
     status_icons: Retained<NSButton>,
     /// In the order of `FLAGS`.
@@ -437,6 +604,11 @@ pub(crate) fn set_choice(popup: &NSPopUpButton) {
     let choice = index(popup.indexOfSelectedItem()).and_then(|choice| row.choices.get(choice));
     if let Some((value, _)) = choice {
         store(row.key, value);
+        match row.key {
+            MENU_ICON_KEY => crate::apply_icon(),
+            LANGUAGE_KEY => apply(),
+            _ => {}
+        }
     }
 }
 
@@ -454,6 +626,9 @@ pub(crate) fn set_flag(checkbox: &NSButton) {
             checkbox.state() == NSControlStateValueOn,
             &NSString::from_str(key),
         );
+        if index == Some(BACKGROUND_FLAG) {
+            crate::capture::configure();
+        }
     }
 }
 
@@ -549,11 +724,14 @@ fn choose_for_set(popup: usize, choice: usize) {
 
 fn record(recording: Recording) {
     if !crate::hotkey::tap_running() {
-        return say("บันทึกไม่ได้: ตรวจสิทธิ์ Accessibility");
+        return say(tr(
+            "บันทึกไม่ได้: ตรวจสิทธิ์ Accessibility",
+            "Can't record: check Accessibility",
+        ));
     }
     say(match recording {
-        Recording::Set(_) => "กด Esc เพื่อยกเลิก",
-        Recording::Key(_) => "Esc ยกเลิก · ⌫ ลบปุ่ม",
+        Recording::Set(_) => tr("กด Esc เพื่อยกเลิก", "Press Esc to cancel"),
+        Recording::Key(_) => tr("Esc ยกเลิก · ⌫ ลบปุ่ม", "Esc cancels · ⌫ clears"),
     });
     RECORDING.set(Some(recording));
     crate::hotkey::start_recording();
@@ -621,7 +799,10 @@ fn recorded_key(action: usize, key: Shortcut) {
         store(SESSION_KEYS_KEY, &keys::bindings_text(&bindings));
         crate::hotkey::set_config(config());
     } else {
-        say("ใช้ปุ่มเดี่ยวหรือร่วมกับ ⇧ เท่านั้น (ยกเว้น Return, Space)");
+        say(tr(
+            "ใช้ปุ่มเดี่ยวหรือร่วมกับ ⇧ เท่านั้น (ยกเว้น Return, Space)",
+            "A single key or with ⇧ only (not Return, Space)",
+        ));
     }
     refresh_controls();
 }
@@ -758,6 +939,263 @@ fn refresh(controls: &Controls) {
         checkbox.setState(state(flag(key, default)));
     }
     refresh_sets(controls);
+    refresh_login(controls);
+}
+
+/// The real state, which may differ from what was clicked.
+fn refresh_login(controls: &Controls) {
+    // SAFETY: mainAppService and status have no preconditions.
+    let status = unsafe { SMAppService::mainAppService().status() };
+    let enabled = status == SMAppServiceStatus::Enabled;
+    controls.login.setState(if enabled {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
+    });
+    let hint = if status == SMAppServiceStatus::RequiresApproval {
+        tr(
+            "รออนุมัติใน System Settings > Login Items",
+            "Needs approval in System Settings > Login Items",
+        )
+    } else {
+        ""
+    };
+    controls
+        .login_hint
+        .setStringValue(&NSString::from_str(hint));
+}
+
+pub(crate) fn login_changed() {
+    with_controls(refresh_login);
+}
+
+pub(crate) fn menu_icon() -> MenuIcon {
+    MenuIcon::from_name(string(MENU_ICON_KEY).as_deref())
+}
+
+fn language() -> Language {
+    Language::from_name(string(LANGUAGE_KEY).as_deref())
+}
+
+/// `preferred` is the user's first preferred language, such as "th-TH".
+fn is_thai(language: Language, preferred: &str) -> bool {
+    match language {
+        Language::Thai => true,
+        Language::English => false,
+        Language::System => preferred == "th" || preferred.starts_with("th-"),
+    }
+}
+
+/// Reads the language into what `tr` uses.
+pub(crate) fn load_language() {
+    let preferred = NSLocale::preferredLanguages()
+        .firstObject()
+        .map(|name| name.to_string())
+        .unwrap_or_default();
+    crate::set_thai(is_thai(language(), &preferred));
+}
+
+/// After many options changed at once: every live consumer reads them again.
+fn apply() {
+    load_language();
+    crate::hotkey::set_config(config());
+    crate::refresh_blocked();
+    crate::apply_icon();
+    crate::capture::configure();
+    // Later: the caller is usually an action of the window that goes.
+    DispatchQueue::main().exec_async(|| autoreleasepool(|_| rebuild()));
+}
+
+/// Builds the window again, in the same place and on the same tab.
+fn rebuild() {
+    let Some(old) = CONTROLS.take() else {
+        return;
+    };
+    if !old.window.isVisible() {
+        return;
+    }
+    let origin = old.window.frame().origin;
+    let tab = old
+        .tabs
+        .selectedTabViewItem()
+        .map_or(0, |item| old.tabs.indexOfTabViewItem(&item));
+    old.window.close();
+    drop(old);
+    SHOWN.set(0);
+    let Some(target) = crate::target() else {
+        return;
+    };
+    open(&target);
+    with_controls(|controls| {
+        controls.tabs.selectTabViewItemAtIndex(tab);
+        controls.window.setFrameOrigin(origin);
+    });
+}
+
+#[derive(Debug, PartialEq)]
+enum Value {
+    Text(String),
+    Bool(bool),
+}
+
+/// The known values of a settings file; unknown keys are skipped. An error changes nothing.
+fn parse_settings(bytes: &[u8]) -> Result<Vec<(&'static str, Value)>, &'static str> {
+    let unreadable = tr("อ่านไฟล์ตั้งค่าไม่ได้", "This is not a settings file");
+    if bytes.len() > MAX_IMPORT {
+        return Err(tr("ไฟล์ใหญ่เกินไป", "The file is too large"));
+    }
+    // SAFETY: a null format pointer is allowed.
+    let list = unsafe {
+        NSPropertyListSerialization::propertyListWithData_options_format_error(
+            &NSData::with_bytes(bytes),
+            NSPropertyListReadOptions::Immutable,
+            std::ptr::null_mut(),
+        )
+    };
+    let list = list
+        .ok()
+        .and_then(|list| list.downcast::<NSDictionary>().ok())
+        .ok_or(unreadable)?;
+    let mut values = Vec::new();
+    for (key, kind) in KEYS {
+        let Some(value) = list.objectForKey(&NSString::from_str(key)) else {
+            continue;
+        };
+        let value = match kind {
+            Kind::Text => value
+                .downcast::<NSString>()
+                .ok()
+                .map(|text| Value::Text(text.to_string())),
+            Kind::Bool => boolean(&value).map(Value::Bool),
+        };
+        let wrong = tr("ไฟล์มีค่าผิดชนิด", "The file has a value of the wrong type");
+        values.push((key, value.ok_or(wrong)?));
+    }
+    // Some other program's file would otherwise reset everything.
+    if values.is_empty() && list.count() > 0 {
+        return Err(unreadable);
+    }
+    Ok(values)
+}
+
+/// A real boolean, not any number.
+fn boolean(value: &AnyObject) -> Option<bool> {
+    [true, false]
+        .into_iter()
+        .find(|&on| std::ptr::addr_eq(value, CFBoolean::new(on)))
+}
+
+/// Stores `values`; every other known key goes back to its default.
+fn replace_settings(values: &[(&str, Value)]) {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    for (key, _) in KEYS {
+        match values.iter().find(|(other, _)| *other == key) {
+            Some((_, Value::Text(text))) => store(key, text),
+            Some((_, Value::Bool(on))) => {
+                defaults.setBool_forKey(*on, &NSString::from_str(key));
+            }
+            None => defaults.removeObjectForKey(&NSString::from_str(key)),
+        }
+    }
+    SHOWN.set(0);
+    apply();
+}
+
+fn alert(mtm: MainThreadMarker, title: &str, text: &str) -> Retained<NSAlert> {
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(text));
+    alert
+}
+
+// The modal panels below run from button actions, with `CONTROLS` in place.
+
+pub(crate) fn export() {
+    let mtm = MainThreadMarker::new().expect("main thread");
+    stop_recording();
+    let panel = NSSavePanel::savePanel(mtm);
+    panel.setNameFieldStringValue(&NSString::from_str("rustab-settings.plist"));
+    if panel.runModal() != NSModalResponseOK {
+        return;
+    }
+    let Some(path) = panel.URL().and_then(|url| url.path()) else {
+        return;
+    };
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let mut names = Vec::new();
+    let mut values: Vec<Retained<AnyObject>> = Vec::new();
+    for (key, kind) in KEYS {
+        let name = NSString::from_str(key);
+        let value = defaults.objectForKey(&name).filter(|value| match kind {
+            Kind::Text => value.downcast_ref::<NSString>().is_some(),
+            Kind::Bool => boolean(value).is_some(),
+        });
+        if let Some(value) = value {
+            names.push(name);
+            values.push(value);
+        }
+    }
+    let names: Vec<&NSString> = names.iter().map(|name| &**name).collect();
+    let values: Vec<&AnyObject> = values.iter().map(|value| &**value).collect();
+    let list = NSDictionary::from_slices(&names, &values);
+    // SAFETY: the dictionary holds only strings and booleans.
+    let data = unsafe {
+        NSPropertyListSerialization::dataWithPropertyList_format_options_error(
+            &list,
+            NSPropertyListFormat::XMLFormat_v1_0,
+            0,
+        )
+    };
+    let written = data.is_ok_and(|data| std::fs::write(path.to_string(), data.to_vec()).is_ok());
+    if !written {
+        alert(mtm, tr("ส่งออกไม่สำเร็จ", "Export failed"), "").runModal();
+    }
+}
+
+pub(crate) fn import() {
+    let mtm = MainThreadMarker::new().expect("main thread");
+    stop_recording();
+    let panel = NSOpenPanel::openPanel(mtm);
+    if panel.runModal() != NSModalResponseOK {
+        return;
+    }
+    let Some(path) = panel.URL().and_then(|url| url.path()) else {
+        return;
+    };
+    let mut bytes = Vec::new();
+    // One byte over the limit is enough to refuse it.
+    let read = std::fs::File::open(path.to_string())
+        .and_then(|file| file.take(MAX_IMPORT as u64 + 1).read_to_end(&mut bytes));
+    let parsed = match read {
+        Ok(_) => parse_settings(&bytes),
+        Err(_) => Err(tr("อ่านไฟล์ไม่ได้", "The file can't be read")),
+    };
+    match parsed {
+        Ok(values) => replace_settings(&values),
+        Err(why) => {
+            alert(mtm, tr("นำเข้าไม่สำเร็จ", "Import failed"), why).runModal();
+        }
+    }
+}
+
+pub(crate) fn reset() {
+    let mtm = MainThreadMarker::new().expect("main thread");
+    stop_recording();
+    let alert = alert(
+        mtm,
+        tr("รีเซ็ตการตั้งค่าทั้งหมด?", "Reset all settings?"),
+        tr(
+            "ปุ่มลัด ปุ่มคำสั่ง รายการแอปที่ยกเว้นและที่ปิดปุ่มลัด หน้าตา ภาษา และตัวเลือกอื่นทั้งหมดจะกลับเป็นค่าเริ่มต้น (การเปิดเองตอน login ไม่เปลี่ยน)",
+            "Shortcuts, command keys, excluded and disabled app lists, appearance, language and all other options return to their defaults. Start at login is not changed.",
+        ),
+    );
+    // AppKit gives a button titled "Cancel" Escape; it is the default here, so Return.
+    let cancel = alert.addButtonWithTitle(&NSString::from_str(tr("ยกเลิก", "Cancel")));
+    cancel.setKeyEquivalent(&NSString::from_str("\r"));
+    alert.addButtonWithTitle(&NSString::from_str(tr("รีเซ็ต", "Reset")));
+    if alert.runModal() == NSAlertSecondButtonReturn {
+        replace_settings(&[]);
+    }
 }
 
 fn refresh_sets(controls: &Controls) {
@@ -768,7 +1206,11 @@ fn refresh_sets(controls: &Controls) {
     let selector = &controls.set_popups[0];
     selector.removeAllItems();
     for (number, set) in (1..).zip(&sets) {
-        let title = format!("ชุดที่ {number} · {}", set.shortcut.label(mtm));
+        let title = format!(
+            "{} {number} · {}",
+            tr("ชุดที่", "Set"),
+            set.shortcut.label(mtm)
+        );
         selector.addItemWithTitle(&NSString::from_str(&title));
     }
     let set = sets[shown];
@@ -791,19 +1233,22 @@ fn refresh_sets(controls: &Controls) {
     for (action, (button, key)) in controls.key_buttons.iter().zip(session_keys()).enumerate() {
         let mut title = match key {
             _ if matches!(recording, Some(Recording::Key(at)) if at == action) => {
-                RECORD_PROMPT.to_string()
+                record_prompt().to_string()
             }
             Some(key) => key.label(mtm),
-            None => "ไม่มี".to_string(),
+            None => tr("ไม่มี", "None").to_string(),
         };
         // Esc always cancels.
-        if ACTIONS[action].0 == "cancel" && title != RECORD_PROMPT {
-            title = key.map_or_else(|| "⎋".to_string(), |_| format!("{title} หรือ ⎋"));
+        if ACTIONS[action].0 == "cancel" && title != record_prompt() {
+            title = key.map_or_else(
+                || "⎋".to_string(),
+                |_| format!("{title} {} ⎋", tr("หรือ", "or")),
+            );
         }
         button.setTitle(&NSString::from_str(&title));
     }
     let title = if matches!(recording, Some(Recording::Set(_))) {
-        RECORD_PROMPT.to_string()
+        record_prompt().to_string()
     } else {
         set.shortcut.label(mtm)
     };
@@ -956,7 +1401,7 @@ fn text_list(
         NSFont::smallSystemFontSize(),
     )));
     let add = button(
-        "เพิ่มแอป…",
+        tr("เพิ่มแอป…", "Add app…"),
         sel!(addApps:),
         rect(6.0, base - 80.0 - height - below, 120.0, 30.0),
         view,
@@ -993,15 +1438,16 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
     unsafe { window.setReleasedWhenClosed(false) };
     window.setHidesOnDeactivate(false);
     window.setCollectionBehavior(NSWindowCollectionBehavior::MoveToActiveSpace);
-    window.setTitle(&NSString::from_str("ตั้งค่า rustab"));
+    window.setTitle(&NSString::from_str(tr("ตั้งค่า rustab", "rustab Settings")));
     let content = window.contentView().expect("window content view");
     let tabs = NSTabView::initWithFrame(
         NSTabView::alloc(mtm),
         rect(8.0, 8.0, WIDTH - 16.0, HEIGHT - 16.0),
     );
     content.addSubview(&tabs);
-    let look = add_tab(&tabs, "หน้าตา", mtm);
-    let list = add_tab(&tabs, "หน้าต่าง", mtm);
+    let first_tab = add_tab(&tabs, tr("ทั่วไป", "General"), mtm);
+    let look = add_tab(&tabs, tr("หน้าตา", "Appearance"), mtm);
+    let list = add_tab(&tabs, tr("หน้าต่าง", "Windows"), mtm);
 
     // AppKit has a bottom-left origin, so rows go downwards from the top.
     let top = tabs.contentRect().size.height - 6.0;
@@ -1017,7 +1463,7 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         mtm,
     );
     let status_icons = checkbox(
-        "แสดงไอคอนสถานะ",
+        tr("แสดงไอคอนสถานะ", "Show status icons"),
         sel!(setStatusIcons:),
         y - 28.0,
         &look,
@@ -1025,8 +1471,8 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         mtm,
     );
     let flag_box = |tag: usize, y: f64, view: &NSView| {
-        let (title, ..) = FLAGS[tag];
-        let toggle = checkbox(title, sel!(setFlag:), y, view, target, mtm);
+        let ((th, en), ..) = FLAGS[tag];
+        let toggle = checkbox(tr(th, en), sel!(setFlag:), y, view, target, mtm);
         toggle.setTag(tag as isize);
         toggle
     };
@@ -1043,7 +1489,7 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         mtm,
     );
     let one_per_app = checkbox(
-        "แสดงแอปละหนึ่งหน้าต่าง",
+        tr("แสดงแอปละหนึ่งหน้าต่าง", "One window per app"),
         sel!(setOnePerApp:),
         y - 28.0,
         &list,
@@ -1055,14 +1501,20 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         &list,
         y - 36.0,
         76.0,
-        "ไม่แสดงแอปหรือหน้าต่างเหล่านี้",
-        "บรรทัดละกฎ: bundle.id หรือ bundle.id | คำในชื่อ\n| !คำ = ชื่อที่ไม่มีคำนี้ · | nowindow = ตอนไม่มีหน้าต่าง",
+        tr(
+            "ไม่แสดงแอปหรือหน้าต่างเหล่านี้",
+            "Don't list these apps or windows",
+        ),
+        tr(
+            "บรรทัดละกฎ: bundle.id หรือ bundle.id | คำในชื่อ\n| !คำ = ชื่อที่ไม่มีคำนี้ · | nowindow = ตอนไม่มีหน้าต่าง",
+            "One rule per line: bundle.id or bundle.id | title text\n| !text = titles without it · | nowindow = no window",
+        ),
         0,
         target,
         mtm,
     );
 
-    let keys = add_tab(&tabs, "ปุ่ม", mtm);
+    let keys = add_tab(&tabs, tr("ปุ่ม", "Keys"), mtm);
     let popup_row = |label, choices: Vec<&'static str>| Row {
         label,
         key: "",
@@ -1074,14 +1526,14 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         &keys,
         top,
         SET_TAG,
-        std::iter::once(popup_row("ชุดปุ่มลัด", Vec::new())),
+        std::iter::once(popup_row(tr("ชุดปุ่มลัด", "Shortcut set"), Vec::new())),
         &mut set_popups,
         target,
         mtm,
     );
     y -= 30.0;
     let add_set = button(
-        "เพิ่มชุด",
+        tr("เพิ่มชุด", "Add set"),
         sel!(addSet:),
         rect(144.0, y, 120.0, 30.0),
         &keys,
@@ -1089,7 +1541,7 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         mtm,
     );
     let remove_set = button(
-        "ลบชุด",
+        tr("ลบชุด", "Remove set"),
         sel!(removeSet:),
         rect(270.0, y, 120.0, 30.0),
         &keys,
@@ -1097,7 +1549,7 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         mtm,
     );
     y -= 32.0;
-    let name = NSTextField::labelWithString(&NSString::from_str("ปุ่มลัด"), mtm);
+    let name = NSTextField::labelWithString(&NSString::from_str(tr("ปุ่มลัด", "Shortcut")), mtm);
     name.setAlignment(NSTextAlignment::Right);
     name.setFrame(rect(10.0, y + 5.0, 130.0, 20.0));
     keys.addSubview(&name);
@@ -1112,13 +1564,26 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
     // SAFETY: the title element is a view in the same window.
     unsafe { record.setAccessibilityTitleUIElement(Some(&name)) };
     let filter = |label, shown: Vec<&'static str>| {
-        popup_row(label, std::iter::once(GENERAL).chain(shown).collect())
+        popup_row(label, std::iter::once(general()).chain(shown).collect())
     };
     let set_rows = [
-        popup_row("เมื่อปล่อยปุ่ม", vec!["สลับหน้าต่าง", "เปิดค้างไว้", "เริ่มค้นหา"]),
-        filter("แอป", Apps::ALL.iter().map(|v| v.label()).collect()),
+        popup_row(
+            tr("เมื่อปล่อยปุ่ม", "On release"),
+            vec![
+                tr("สลับหน้าต่าง", "Switch"),
+                tr("เปิดค้างไว้", "Stay open"),
+                tr("เริ่มค้นหา", "Search"),
+            ],
+        ),
+        filter(
+            tr("แอป", "Apps"),
+            Apps::ALL.iter().map(|v| v.label()).collect(),
+        ),
         filter("Space", Spaces::ALL.iter().map(|v| v.label()).collect()),
-        filter("จอ", Screens::ALL.iter().map(|v| v.label()).collect()),
+        filter(
+            tr("จอ", "Screens"),
+            Screens::ALL.iter().map(|v| v.label()).collect(),
+        ),
     ];
     let mut y = add_popups(
         &keys,
@@ -1135,9 +1600,9 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
     message.setTextColor(Some(&NSColor::systemRedColor()));
     let toggles = (0..)
         .zip(TOGGLES)
-        .map(|(tag, (title, ..))| {
+        .map(|(tag, ((th, en), ..))| {
             y -= 22.0;
-            let toggle = checkbox(title, sel!(setToggle:), y, &keys, target, mtm);
+            let toggle = checkbox(tr(th, en), sel!(setToggle:), y, &keys, target, mtm);
             toggle.setFrame(rect(60.0, y, 340.0, 22.0));
             toggle.setTag(tag);
             toggle
@@ -1147,20 +1612,23 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         &keys,
         y - 4.0,
         48.0,
-        "ปิดปุ่มลัดเมื่อใช้แอปเหล่านี้",
-        "บรรทัดละแอป: bundle.id หรือ bundle.id | fullscreen",
+        tr("ปิดปุ่มลัดเมื่อใช้แอปเหล่านี้", "Turn shortcuts off in these apps"),
+        tr(
+            "บรรทัดละแอป: bundle.id หรือ bundle.id | fullscreen",
+            "One app per line: bundle.id or bundle.id | fullscreen",
+        ),
         1,
         target,
         mtm,
     );
 
-    let in_session = add_tab(&tabs, "ปุ่มในหน้าต่างเลือก", mtm);
+    let in_session = add_tab(&tabs, tr("ปุ่มคำสั่ง", "Actions"), mtm);
     let mut y = top;
     let key_buttons = (0..)
         .zip(ACTIONS)
-        .map(|(tag, (_, shown))| {
+        .map(|(tag, (_, (th, en)))| {
             y -= 32.0;
-            let name = NSTextField::labelWithString(&NSString::from_str(shown), mtm);
+            let name = NSTextField::labelWithString(&NSString::from_str(tr(th, en)), mtm);
             name.setAlignment(NSTextAlignment::Right);
             name.setFrame(rect(10.0, y + 5.0, 130.0, 20.0));
             in_session.addSubview(&name);
@@ -1177,26 +1645,32 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
     key_message.setAlignment(NSTextAlignment::Center);
     key_message.setTextColor(Some(&NSColor::systemRedColor()));
     for text in [
-        "ปุ่มลัดของชุดเลื่อนถัดไปได้เสมอ (⇧ = ย้อนกลับ)",
-        "ปุ่มเดียวใช้ได้คำสั่งเดียว · ตอนค้นหาปุ่มเหล่านี้คือตัวอักษร",
+        tr(
+            "ปุ่มลัดของชุดเลื่อนถัดไปได้เสมอ (⇧ = ย้อนกลับ)",
+            "The set's shortcut always moves on (⇧ = back)",
+        ),
+        tr(
+            "ปุ่มเดียวใช้ได้คำสั่งเดียว · ตอนค้นหาปุ่มเหล่านี้คือตัวอักษร",
+            "One action per key · in search they type text",
+        ),
     ] {
         y -= 22.0;
         label(text, y, &in_session, mtm).setAlignment(NSTextAlignment::Center);
     }
 
-    let display = add_tab(&tabs, "การแสดง", mtm);
+    let display = add_tab(&tabs, tr("การแสดง", "Display"), mtm);
     let y = add_popups(
         &display,
         top,
         LOOK_ROWS + LIST_ROWS,
-        rows,
+        rows.by_ref().take(DISPLAY_ROWS),
         &mut popups,
         target,
         mtm,
     );
     let mut flags = vec![flag_box(0, y - 28.0, &display)];
     flags.append(&mut look_flags);
-    flags.extend((DISPLAY_FLAGS..FLAGS.len()).map(|tag| {
+    flags.extend((DISPLAY_FLAGS..BACKGROUND_FLAG).map(|tag| {
         flag_box(
             tag,
             y - 28.0 - 24.0 * (tag + 1 - DISPLAY_FLAGS) as f64,
@@ -1204,24 +1678,70 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         )
     }));
 
+    let login = checkbox(
+        tr("เปิดเองตอน login", "Start at login"),
+        sel!(toggleLogin:),
+        top - 30.0,
+        &first_tab,
+        target,
+        mtm,
+    );
+    let login_hint = label("", top - 52.0, &first_tab, mtm);
+    login_hint.setAlignment(NSTextAlignment::Center);
+    login_hint.setFont(Some(&NSFont::systemFontOfSize(
+        NSFont::smallSystemFontSize(),
+    )));
+    let y = add_popups(
+        &first_tab,
+        top - 56.0,
+        LOOK_ROWS + LIST_ROWS + DISPLAY_ROWS,
+        rows,
+        &mut popups,
+        target,
+        mtm,
+    );
+    let background = flag_box(BACKGROUND_FLAG, y - 32.0, &first_tab);
+    background.setFrame(rect(60.0, y - 32.0, 340.0, 22.0));
+    flags.push(background);
+    for (at, title, action) in [
+        (
+            0.0,
+            tr("ส่งออกการตั้งค่า…", "Export settings…"),
+            sel!(exportSettings:),
+        ),
+        (
+            1.0,
+            tr("นำเข้าการตั้งค่า…", "Import settings…"),
+            sel!(importSettings:),
+        ),
+        (2.0, tr("รีเซ็ตทั้งหมด…", "Reset all…"), sel!(resetSettings:)),
+    ] {
+        let frame = rect(100.0, y - 76.0 - 34.0 * at, 220.0, 30.0);
+        button(title, action, frame, &first_tab, target, mtm);
+    }
+
     window.setDelegate(Some(ProtocolObject::from_ref(target)));
     tabs.setDelegate(Some(ProtocolObject::from_ref(target)));
     window.setAutorecalculatesKeyViewLoop(true);
     window.recalculateKeyViewLoop();
-    tabs.tabViewItemAtIndex(3)
+    tabs.tabViewItemAtIndex(4)
         .setInitialFirstResponder(key_buttons.first().map(|button| -> &NSView { button }));
-    for (index, first) in [(0, 0), (1, LOOK_ROWS), (4, LOOK_ROWS + LIST_ROWS)] {
+    for (index, first) in [(1, 0), (2, LOOK_ROWS), (5, LOOK_ROWS + LIST_ROWS)] {
         tabs.tabViewItemAtIndex(index)
             .setInitialFirstResponder(popups.get(first).map(|popup| -> &NSView { popup }));
     }
-    tabs.tabViewItemAtIndex(2)
+    tabs.tabViewItemAtIndex(3)
         .setInitialFirstResponder(set_popups.first().map(|popup| -> &NSView { popup }));
-    if let Some(first) = popups.first() {
-        window.setInitialFirstResponder(Some(first));
-    }
+    let first: &NSView = &login;
+    tabs.tabViewItemAtIndex(0)
+        .setInitialFirstResponder(Some(first));
+    window.setInitialFirstResponder(Some(first));
     window.center();
     Controls {
         window,
+        tabs,
+        login,
+        login_hint,
         popups,
         status_icons,
         flags,
@@ -1269,6 +1789,69 @@ mod tests {
         );
         let many: String = (0..12).map(|key| format!("command+{key}\n")).collect();
         assert_eq!(parse_sets(&many).len(), MAX_SETS);
+    }
+
+    fn plist(body: &str) -> Vec<u8> {
+        format!("<plist version=\"1.0\"><dict>{body}</dict></plist>").into_bytes()
+    }
+
+    #[test]
+    fn import_is_validated_whole() {
+        let good = plist(
+            "<key>style</key><string>Titles</string><key>vim</key><true/><key>zzz</key><integer>1</integer>",
+        );
+        assert_eq!(
+            parse_settings(&good),
+            Ok(vec![
+                ("style", Value::Text("Titles".into())),
+                ("vim", Value::Bool(true))
+            ])
+        );
+        // Missing keys are left out, so they go back to default.
+        assert_eq!(parse_settings(&plist("")), Ok(Vec::new()));
+        for bad in [
+            plist("<key>style</key><true/>"),
+            plist("<key>style</key><string>Titles</string><key>vim</key><integer>1</integer>"),
+            plist("<key>zzz</key><true/>"),
+            b"<plist version=\"1.0\"><array/></plist>".to_vec(),
+            b"junk {".to_vec(),
+            vec![b' '; MAX_IMPORT + 1],
+        ] {
+            assert!(parse_settings(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn every_key_is_listed() {
+        let listed = |key: &str| KEYS.iter().filter(|(other, _)| *other == key).count() == 1;
+        let mut constants = 0;
+        for line in include_str!("settings.rs").lines() {
+            if let Some((_, key)) = line.split_once("_KEY: &str = \"") {
+                assert!(listed(key.trim_end_matches("\";")), "{line}");
+                constants += 1;
+            }
+        }
+        assert_eq!(KEYS.len(), constants + TOGGLES.len() + FLAGS.len());
+        assert!(TOGGLES.iter().chain(&FLAGS).all(|(_, key, _)| listed(key)));
+        assert_eq!(FLAGS[BACKGROUND_FLAG].1, "backgroundCapture");
+    }
+
+    #[test]
+    fn language_and_icon_choice() {
+        for (stored, preferred, thai) in [
+            (None, "th-TH", true),
+            (None, "en-US", false),
+            (Some("system"), "th", true),
+            (Some("th"), "en-US", true),
+            (Some("en"), "th-TH", false),
+            (Some("xx"), "fr", false),
+        ] {
+            assert_eq!(is_thai(Language::from_name(stored), preferred), thai);
+        }
+        assert_eq!(MenuIcon::from_name(None), MenuIcon::Default);
+        assert_eq!(MenuIcon::from_name(Some("junk")), MenuIcon::Default);
+        assert_eq!(MenuIcon::from_name(Some("hidden")), MenuIcon::Hidden);
+        assert_eq!(MenuIcon::from_name(Some("square.grid.2x2")), MenuIcon::Grid);
     }
 
     #[test]

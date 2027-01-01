@@ -12,6 +12,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -51,7 +52,24 @@ use windows::Window;
 /// Menu item tags; other items have tag 0. Style items are STYLE_TAG + index in `Style::ALL`.
 const STATUS_TAG: isize = 1;
 const LOGIN_TAG: isize = 2;
+const SETTINGS_TAG: isize = 3;
 const STYLE_TAG: isize = 10;
+
+/// The language in use, read by `settings::load_language`.
+static ENGLISH: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_thai(thai: bool) {
+    ENGLISH.store(!thai, Ordering::Relaxed);
+}
+
+/// Every user-visible text goes through here.
+pub(crate) fn tr(thai: &'static str, english: &'static str) -> &'static str {
+    if ENGLISH.load(Ordering::Relaxed) {
+        english
+    } else {
+        thai
+    }
+}
 
 static LOG: OnceLock<Mutex<File>> = OnceLock::new();
 
@@ -85,6 +103,8 @@ thread_local! {
     // `Some` while open. Moved out while in use, so nothing is borrowed across AppKit or AX calls.
     static SWITCHER: Cell<Option<Switcher>> = const { Cell::new(None) };
     static MENU: OnceCell<Retained<NSMenu>> = const { OnceCell::new() };
+    static STATUS: OnceCell<(Retained<NSStatusItem>, Retained<MenuTarget>)> =
+        const { OnceCell::new() };
     // Window IDs, most recent first.
     static RECENT: Cell<Vec<u32>> = const { Cell::new(Vec::new()) };
 }
@@ -104,6 +124,23 @@ define_class!(
         #[unsafe(method(toggleLogin:))]
         fn toggle_login(&self, _sender: Option<&AnyObject>) {
             toggle_login();
+            // Also the Settings checkbox, which must show what macOS did.
+            settings::login_changed();
+        }
+
+        #[unsafe(method(exportSettings:))]
+        fn export_settings(&self, _sender: Option<&AnyObject>) {
+            settings::export();
+        }
+
+        #[unsafe(method(importSettings:))]
+        fn import_settings(&self, _sender: Option<&AnyObject>) {
+            settings::import();
+        }
+
+        #[unsafe(method(resetSettings:))]
+        fn reset_settings(&self, _sender: Option<&AnyObject>) {
+            settings::reset();
         }
 
         #[unsafe(method(setStyle:))]
@@ -271,6 +308,7 @@ fn main() {
 
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
+    settings::load_language();
     // Both must stay alive: the menu item does not retain its target.
     let menu_bar = menu_bar(mtm);
     app.setMainMenu(Some(&edit_menu(mtm)));
@@ -280,6 +318,7 @@ fn main() {
     hotkey::set_config(settings::config());
     observe_apps(&menu_bar.1);
     refresh_blocked();
+    capture::configure();
 
     // SAFETY: the system-wide element sets the timeout for all AX messaging.
     let error = unsafe { AXUIElement::new_system_wide().set_messaging_timeout(0.15) };
@@ -364,18 +403,6 @@ fn menu_bar(mtm: MainThreadMarker) -> (Retained<NSStatusItem>, Retained<MenuTarg
     let target: Retained<MenuTarget> = unsafe { msg_send![super(this), init] };
 
     let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
-    let data = NSData::with_bytes(include_bytes!("../assets/menubar.png"));
-    let image = NSImage::initWithData(NSImage::alloc(), &data);
-    match (item.button(mtm), image) {
-        (Some(button), Some(image)) => {
-            image.setSize(NSSize::new(18.0, 18.0));
-            image.setTemplate(true);
-            image.setAccessibilityDescription(Some(&NSString::from_str("rustab")));
-            button.setImage(Some(&image));
-        }
-        _ => log("status item button or image missing"),
-    }
-
     let menu = NSMenu::new(mtm);
     let add = |title: &str, action: Option<Sel>, tag: isize| {
         let entry = menu_item(mtm, title, action);
@@ -395,15 +422,54 @@ fn menu_bar(mtm: MainThreadMarker) -> (Retained<NSStatusItem>, Retained<MenuTarg
         add(style.label(), Some(sel!(setStyle:)), tag);
     }
     separator();
-    add("ตั้งค่า…", Some(sel!(openSettings:)), 0);
-    add("เปิดเองตอน login", Some(sel!(toggleLogin:)), LOGIN_TAG);
+    // Titled in `refresh_menu`, in the language of the moment.
+    add("", Some(sel!(openSettings:)), SETTINGS_TAG);
+    add("", Some(sel!(toggleLogin:)), LOGIN_TAG);
     separator();
     add("Report Bug", Some(sel!(reportBug:)), 0);
     add("Quit", Some(sel!(terminate:)), 0);
     menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
     item.setMenu(Some(&menu));
     MENU.with(|slot| _ = slot.set(menu));
+    STATUS.with(|slot| _ = slot.set((item.clone(), target.clone())));
+    apply_icon();
     (item, target)
+}
+
+pub(crate) fn target() -> Option<Retained<MenuTarget>> {
+    STATUS.with(|slot| slot.get().map(|(_, target)| target.clone()))
+}
+
+/// Shows the stored menu bar icon, or none.
+pub(crate) fn apply_icon() {
+    let Some(item) = STATUS.with(|slot| slot.get().map(|(item, _)| item.clone())) else {
+        return;
+    };
+    let mtm = MainThreadMarker::new().expect("main thread");
+    let choice = settings::menu_icon();
+    item.setVisible(choice != panel::MenuIcon::Hidden);
+    let name = NSString::from_str("rustab");
+    let symbol = match choice {
+        panel::MenuIcon::Default | panel::MenuIcon::Hidden => None,
+        _ => NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str(choice.name()),
+            Some(&name),
+        ),
+    };
+    let image = symbol.or_else(|| {
+        let data = NSData::with_bytes(include_bytes!("../assets/menubar.png"));
+        let image = NSImage::initWithData(NSImage::alloc(), &data)?;
+        image.setSize(NSSize::new(18.0, 18.0));
+        Some(image)
+    });
+    match (item.button(mtm), image) {
+        (Some(button), Some(image)) => {
+            image.setTemplate(true);
+            image.setAccessibilityDescription(Some(&name));
+            button.setImage(Some(&image));
+        }
+        _ => log("status item button or image missing"),
+    }
 }
 
 fn refresh_menu(menu: &NSMenu) {
@@ -418,7 +484,12 @@ fn refresh_menu(menu: &NSMenu) {
     if let Some(item) = menu.itemWithTag(STATUS_TAG) {
         item.setTitle(&NSString::from_str(&status));
     }
+    if let Some(item) = menu.itemWithTag(SETTINGS_TAG) {
+        item.setTitle(&NSString::from_str(tr("ตั้งค่า…", "Settings…")));
+    }
     if let Some(item) = menu.itemWithTag(LOGIN_TAG) {
+        let title = tr("เปิดเองตอน login", "Start at login");
+        item.setTitle(&NSString::from_str(title));
         // SAFETY: mainAppService and status have no preconditions.
         let status = unsafe { SMAppService::mainAppService().status() };
         set_checked(&item, status == SMAppServiceStatus::Enabled);
@@ -441,13 +512,17 @@ fn set_checked(item: &NSMenuItem, on: bool) {
 
 fn status_text(shortcut: &str, trusted: bool, tap: bool, screen_recording: bool) -> String {
     if !trusted {
-        "○ ขาดสิทธิ์ Accessibility".into()
+        tr("○ ขาดสิทธิ์ Accessibility", "○ Accessibility not allowed").into()
     } else if !tap {
-        format!("○ {shortcut} ใช้ไม่ได้")
+        format!("○ {shortcut} {}", tr("ใช้ไม่ได้", "not working"))
     } else if !screen_recording {
-        format!("● ใช้งานอยู่ ({shortcut}) · ไม่มีสิทธิ์ Screen Recording")
+        format!(
+            "● {} ({shortcut}) · {}",
+            tr("ใช้งานอยู่", "Active"),
+            tr("ไม่มีสิทธิ์ Screen Recording", "no Screen Recording")
+        )
     } else {
-        format!("● ใช้งานอยู่ ({shortcut})")
+        format!("● {} ({shortcut})", tr("ใช้งานอยู่", "Active"))
     }
 }
 
@@ -664,6 +739,14 @@ fn with_switcher<T>(action: impl FnOnce(&mut Switcher) -> T) -> Option<T> {
     }
     SWITCHER.set(Some(switcher));
     Some(result)
+}
+
+pub(crate) fn switcher_open() -> bool {
+    // Moved out only on the main thread, by a caller that puts it back.
+    let switcher = SWITCHER.take();
+    let open = switcher.is_some();
+    SWITCHER.set(switcher);
+    open
 }
 
 fn close() -> Option<Switcher> {
@@ -1129,6 +1212,12 @@ fn open(set: usize, forward: bool, session: u32) {
         return hotkey::end_session(session);
     };
     let requests = panel::prepare(&list, selected, options, &screen);
+    // Pictures from the background, if any, until the fresh ones arrive.
+    for &(id, ..) in &requests {
+        if let Some(image) = capture::cached(id) {
+            panel::set_thumbnail(id, &image);
+        }
+    }
     let (hover, click) = settings::mouse();
     SWITCHER.set(Some(Switcher {
         windows: list,

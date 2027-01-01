@@ -1,10 +1,11 @@
+use std::cell::Cell;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::AllocAnyThread;
 use objc2::rc::autoreleasepool;
 use objc2_core_foundation::CFRetained;
@@ -14,7 +15,9 @@ use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration, SCWindow,
 };
 
-use crate::panel::{self, Request};
+use crate::listing::{self, Apps, Screens, Spaces};
+use crate::panel::{self, Request, Style};
+use crate::settings::{self, Options};
 use crate::windows;
 
 /// Changes on every open and close; results from an older one are dropped.
@@ -52,7 +55,11 @@ impl Batch {
                     return;
                 }
                 if let Some(image) = image {
-                    panel::set_thumbnail(id, &image.get());
+                    let image = image.get();
+                    panel::set_thumbnail(id, &image);
+                    if ON.get() {
+                        keep(id, image);
+                    }
                     batch.done.fetch_add(1, Ordering::SeqCst);
                 }
                 if batch.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
@@ -126,12 +133,139 @@ pub(crate) fn start(requests: Vec<Request>, started: Instant) {
     }
 }
 
-/// One window for the preview, apart from the thumbnails' generation. `done` may run on any
+/// Between background passes.
+const REFRESH: Duration = Duration::from_secs(10);
+/// The largest picture kept, in pixels: a large tile on a Retina screen.
+const KEPT: (f64, f64) = (800.0, 446.0);
+const MOST_KEPT: usize = 30;
+
+thread_local! {
+    /// Window ID to its last picture, for background capture. Main thread.
+    static CACHE: Cell<Vec<(u32, CFRetained<CGImage>)>> = const { Cell::new(Vec::new()) };
+    /// Changes when background capture is set up again; an older timer stops.
+    static CHAIN: Cell<u64> = const { Cell::new(0) };
+    /// The stored option, as `configure` last read it.
+    static ON: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn cached(id: u32) -> Option<CFRetained<CGImage>> {
+    let cache = CACHE.take();
+    let found = cache.iter().find(|(other, _)| *other == id);
+    let found = found.map(|(_, image)| image.clone());
+    CACHE.set(cache);
+    found.filter(|_| CGPreflightScreenCaptureAccess())
+}
+
+fn keep(id: u32, image: CFRetained<CGImage>) {
+    // `windows::picture`, the fallback, ignores the size asked for.
+    if CGImage::width(Some(&image)) as f64 > KEPT.0 || CGImage::height(Some(&image)) as f64 > KEPT.1
+    {
+        return;
+    }
+    let mut cache = CACHE.take();
+    cache.retain(|(other, _)| *other != id);
+    cache.push((id, image));
+    // The oldest go first.
+    let extra = cache.len().saturating_sub(MOST_KEPT);
+    cache.drain(..extra);
+    CACHE.set(cache);
+}
+
+/// Starts or stops background capture as stored. Off means no timer and no pictures.
+pub(crate) fn configure() {
+    CHAIN.set(CHAIN.get() + 1);
+    ON.set(Options::load().background_capture);
+    if ON.get() {
+        later(CHAIN.get());
+    } else {
+        CACHE.take();
+    }
+}
+
+fn later(chain: u64) {
+    if let Ok(when) = DispatchTime::try_from(REFRESH) {
+        let _ = DispatchQueue::main().after(when, move || autoreleasepool(|_| tick(chain)));
+    }
+}
+
+fn tick(chain: u64) {
+    if CHAIN.get() != chain {
+        return;
+    }
+    later(chain);
+    if crate::switcher_open() {
+        return;
+    }
+    let options = Options::load();
+    let used = options.style == Style::Thumbnails || options.preview;
+    if !used || !CGPreflightScreenCaptureAccess() {
+        CACHE.take();
+        return;
+    }
+    let mut rules = settings::rules();
+    // Any shortcut set may show more than the general filters.
+    (rules.apps, rules.spaces, rules.screens) = (Apps::All, Spaces::All, Screens::All);
+    let generation = GENERATION.load(Ordering::SeqCst);
+    // Listing waits for other apps to answer.
+    std::thread::spawn(move || {
+        autoreleasepool(|_| {
+            let list = windows::list(rules.needs());
+            let infos: Vec<&windows::Info> = list.iter().map(|window| &window.info).collect();
+            let (shown, _) = listing::arrange(&infos, &rules, None, false, &[], true);
+            let ids: Vec<u32> = shown.iter().map(|&at| list[at].id).collect();
+            let requests: Vec<Request> = shown
+                .iter()
+                .map(|&at| &list[at])
+                .filter(|window| !window.minimized && window.id != 0)
+                .filter_map(|window| Some((window.id, fit(window.size)?)))
+                .map(|(id, (width, height))| (id, width, height))
+                .take(MOST_KEPT)
+                .collect();
+            DispatchQueue::main().exec_async(move || {
+                autoreleasepool(|_| {
+                    if CHAIN.get() != chain || GENERATION.load(Ordering::SeqCst) != generation {
+                        return;
+                    }
+                    // Closed windows lose their pictures.
+                    let mut cache = CACHE.take();
+                    cache.retain(|(id, _)| ids.contains(id));
+                    CACHE.set(cache);
+                    one(
+                        requests,
+                        move || GENERATION.load(Ordering::SeqCst) == generation,
+                        move |id, image| {
+                            let Some(image) = image else {
+                                return;
+                            };
+                            DispatchQueue::main().exec_async(move || {
+                                if CHAIN.get() == chain {
+                                    keep(id, image.get());
+                                }
+                            });
+                        },
+                    );
+                });
+            });
+        });
+    });
+}
+
+/// Pixel size within `KEPT` with the window's shape.
+fn fit((width, height): (f64, f64)) -> Option<(usize, usize)> {
+    if width < 1.0 || height < 1.0 {
+        return None;
+    }
+    let scale = (KEPT.0 / width).min(KEPT.1 / height).min(2.0);
+    let pixels = |points: f64| (points * scale).floor().max(1.0) as usize;
+    Some((pixels(width), pixels(height)))
+}
+
+/// Windows for the preview or the background pass, apart from the thumbnails' generation. `done` may run on any
 /// thread, and is not called for a window that is not there.
 pub(crate) fn one(
-    (id, width, height): Request,
+    requests: Vec<Request>,
     current: impl Fn() -> bool + 'static,
-    done: impl Fn(Option<Image>) + Clone + 'static,
+    done: impl Fn(u32, Option<Image>) + Clone + 'static,
 ) {
     let handler = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut NSError| {
@@ -148,12 +282,15 @@ pub(crate) fn one(
                 };
                 // SAFETY: content is a valid SCShareableContent.
                 let windows = unsafe { content.windows() };
-                // SAFETY: windowID is a plain property of a valid SCWindow.
-                let window = windows
-                    .iter()
-                    .find(|window| unsafe { window.windowID() } == id);
-                if let Some(window) = window {
-                    shoot(&window, id, width, height, done.clone());
+                for &(id, width, height) in &requests {
+                    // SAFETY: windowID is a plain property of a valid SCWindow.
+                    let window = windows
+                        .iter()
+                        .find(|window| unsafe { window.windowID() } == id);
+                    if let Some(window) = window {
+                        let done = done.clone();
+                        shoot(&window, id, width, height, move |image| done(id, image));
+                    }
                 }
             });
         },

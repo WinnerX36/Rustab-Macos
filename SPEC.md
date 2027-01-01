@@ -59,6 +59,18 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
 - Other-Space windows are ordered by recent use: the in-memory list (64 IDs) records the frontmost current-Space
   window on open and the chosen window on commit; unknown windows go last. Switches made outside rustab are not seen.
 - Opening the app again while it runs (Finder, Spotlight, `open`) shows the menu bar menu at the pointer.
+- Menu bar icon (`menuIcon`): `default` (assets/menubar.png), the SF Symbols `macwindow.on.rectangle` or
+  `square.grid.2x2`, or `hidden`; applies at once. Hidden, opening the app again still shows the menu.
+- Language (`language`): `system` (Thai if the first preferred language is Thai, else English), `th`, `en`. Every
+  user-visible text goes through `tr(thai, english)`; a change rebuilds an open Settings window. Stored values do
+  not depend on it.
+- Background capture (`backgroundCapture`, false): every 10 s, while the switcher is closed, Screen Recording is
+  granted and the style is Thumbnails or preview is on, listed windows are captured off the main thread. Up to 30
+  pictures of at most 800x446 pixels stay in memory, closed windows lose theirs, and the switcher and preview show
+  them until fresh ones arrive. Off means no timer and no pictures. It uses more power.
+- Export, import and reset cover exactly the keys in `KEYS` (not the login item). A property list; import is limited
+  to 1 MiB, checks every known key's type first, skips unknown keys, sends missing ones back to default, and changes
+  nothing for a bad file or one with only unknown keys. Reset asks first, Cancel being the default.
 - Menu bar item: status line, style choice, "ตั้งค่า…", "เปิดเองตอน login" (off until clicked), Report Bug, Quit.
   Status is read each time the menu opens: working, missing Accessibility, or the shortcut not working (the first set's label); a missing
   Screen Recording grant is appended to the working text.
@@ -134,7 +146,8 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
   - Titles: vertical list, one row per window (app icon, title, minimized badge). Width follows the longest
     title within 320-640 pt (scaled by size); longer lists show fixed pages of rows. No window images are captured.
 - Settings window: one non-resizable panel, created on first use and reused, closed with its button or Esc.
-  Tabs "หน้าตา" (appearance, status icons, badges, tile buttons), "หน้าต่าง" (which windows), "ปุ่ม" (shortcuts, key groups, mouse, disabled apps), "ปุ่มในหน้าต่างเลือก" (one button per rebindable action: press it, then a
+  Tabs "ทั่วไป" (start at login showing the real SMAppService state, menu bar icon, language, background
+  capture, export, import, reset), "หน้าตา" (appearance, status icons, badges, tile buttons), "หน้าต่าง" (which windows), "ปุ่ม" (shortcuts, key groups, mouse, disabled apps), "ปุ่มคำสั่ง" (one button per rebindable action: press it, then a
   key; Esc ends, Backspace clears) and "การแสดง" (screen, delay, pointer, fade, preview); it shows the stored values each time it opens and
   follows the menu. Recording a shortcut ends with Esc, a tab or set change, or the window losing focus. The text lists are saved on every change; "เพิ่มแอป…" appends the bundle IDs of apps chosen
   from /Applications (system apps included). In the text view Tab leaves the field and Esc closes the window. A main menu with an Edit
@@ -164,8 +177,9 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
 - `src/listing.rs`: pure filtering, ordering and selection over `windows::Info`.
 - `src/panel.rs`: non-activating NSPanel with a grid of tiles or a list of title rows; every number that depends
   on style and size comes from one `Metrics` value.
-- `src/capture.rs`: one-shot ScreenCaptureKit thumbnails, captured only while the switcher is open in the
-  Thumbnails style. Images stay in memory, are dropped on close, and are never written to disk. Without Screen Recording, tiles show app icons.
+- `src/capture.rs`: one-shot ScreenCaptureKit thumbnails, captured while the switcher is open in the
+  Thumbnails style (and in the background when set). Images stay in memory, are dropped on close unless background
+  capture is on, and are never written to disk. Without Screen Recording, tiles show app icons.
 - `src/settings.rs`: the stored options and the Settings window.
 - `src/main.rs`: NSApplication accessory policy, Accessibility prompt, command dispatch, menu bar
   (template image assets/menubar.png, status line, styles, Settings, login item through SMAppService, Report Bug,

@@ -151,7 +151,7 @@ define_class!(
 
 /// A setting with fixed choices: stored value and the text shown for it.
 macro_rules! choice {
-    ($name:ident, $default:ident, $($variant:ident = $key:literal, $label:literal;)+) => {
+    ($name:ident, $default:ident, $($variant:ident = $key:literal, $th:literal, $en:literal;)+) => {
         #[derive(Clone, Copy, Debug, PartialEq)]
         pub(crate) enum $name {
             $($variant),+
@@ -169,7 +169,7 @@ macro_rules! choice {
 
             pub(crate) fn label(self) -> &'static str {
                 match self {
-                    $($name::$variant => $label),+
+                    $($name::$variant => crate::tr($th, $en)),+
                 }
             }
 
@@ -188,27 +188,39 @@ macro_rules! choice {
 pub(crate) use choice;
 
 choice!(Style, Thumbnails,
-    Thumbnails = "Thumbnails", "Thumbnails";
-    AppIcons = "App Icons", "App Icons";
-    Titles = "Titles", "Titles";
+    Thumbnails = "Thumbnails", "Thumbnails", "Thumbnails";
+    AppIcons = "App Icons", "App Icons", "App Icons";
+    Titles = "Titles", "Titles", "Titles";
 );
 choice!(Size, Medium,
-    Small = "small", "เล็ก";
-    Medium = "medium", "กลาง";
-    Large = "large", "ใหญ่";
-    Auto = "auto", "อัตโนมัติ";
+    Small = "small", "เล็ก", "Small";
+    Medium = "medium", "กลาง", "Medium";
+    Large = "large", "ใหญ่", "Large";
+    Auto = "auto", "อัตโนมัติ", "Automatic";
 );
 choice!(ShowOn, Pointer,
-    Pointer = "pointer", "จอที่มีเมาส์";
-    Active = "active", "จอที่ใช้อยู่";
-    MenuBar = "menubar", "จอที่มีแถบเมนู";
+    Pointer = "pointer", "จอที่มีเมาส์", "Screen with pointer";
+    Active = "active", "จอที่ใช้อยู่", "Active screen";
+    MenuBar = "menubar", "จอที่มีแถบเมนู", "Screen with menu bar";
+);
+// The stored name of a symbol icon is the SF Symbol's; "default" is assets/menubar.png.
+choice!(MenuIcon, Default,
+    Default = "default", "ไอคอน rustab", "rustab icon";
+    Windows = "macwindow.on.rectangle", "หน้าต่างซ้อน", "Stacked windows";
+    Grid = "square.grid.2x2", "ตาราง", "Grid";
+    Hidden = "hidden", "ซ่อน", "Hidden";
+);
+choice!(Language, System,
+    System = "system", "ตามระบบ", "System";
+    Thai = "th", "ไทย", "ไทย";
+    English = "en", "English", "English";
 );
 choice!(Delay, Zero,
-    Zero = "0", "ไม่หน่วง";
-    Ms100 = "100", "100 ms";
-    Ms200 = "200", "200 ms";
-    Ms300 = "300", "300 ms";
-    Ms500 = "500", "500 ms";
+    Zero = "0", "ไม่หน่วง", "No delay";
+    Ms100 = "100", "100 ms", "100 ms";
+    Ms200 = "200", "200 ms", "200 ms";
+    Ms300 = "300", "300 ms", "300 ms";
+    Ms500 = "500", "500 ms", "500 ms";
 );
 
 impl Delay {
@@ -218,20 +230,20 @@ impl Delay {
     }
 }
 choice!(Theme, ByStyle,
-    ByStyle = "style", "ตามแบบ";
-    System = "system", "ตามระบบ";
-    Light = "light", "สว่าง";
-    Dark = "dark", "มืด";
+    ByStyle = "style", "ตามแบบ", "Match style";
+    System = "system", "ตามระบบ", "System";
+    Light = "light", "สว่าง", "Light";
+    Dark = "dark", "มืด", "Dark";
 );
 choice!(TitleText, Window,
-    Window = "window", "ชื่อหน้าต่าง";
-    App = "app", "ชื่อแอป";
-    Both = "both", "ชื่อแอป - ชื่อหน้าต่าง";
+    Window = "window", "ชื่อหน้าต่าง", "Window title";
+    App = "app", "ชื่อแอป", "App name";
+    Both = "both", "ชื่อแอป - ชื่อหน้าต่าง", "App name - window title";
 );
 choice!(Truncation, End,
-    End = "end", "ท้าย";
-    Middle = "middle", "กลาง";
-    Start = "start", "ต้น";
+    End = "end", "ท้าย", "End";
+    Middle = "middle", "กลาง", "Middle";
+    Start = "start", "ต้น", "Start";
 );
 
 impl Theme {
@@ -985,7 +997,7 @@ pub(crate) fn composing() -> bool {
 
 fn search_field(ui: &Ui, mtm: MainThreadMarker) -> Retained<NSTextField> {
     let field = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
-    field.setPlaceholderString(Some(&NSString::from_str("ค้นหา")));
+    field.setPlaceholderString(Some(&NSString::from_str(crate::tr("ค้นหา", "Search"))));
     field.setFont(Some(&NSFont::systemFontOfSize(ui.metrics.font)));
     field.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
     field
@@ -1374,7 +1386,7 @@ fn rebuild(ui: &mut Ui, mtm: MainThreadMarker) {
     let nothing = ui.field.is_some() && ui.items.is_empty();
     if nothing || ui.style == Style::AppIcons {
         let text = if nothing {
-            "ไม่พบหน้าต่าง"
+            crate::tr("ไม่พบหน้าต่าง", "No windows found")
         } else {
             ""
         };

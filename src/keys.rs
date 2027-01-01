@@ -76,16 +76,16 @@ impl Shortcut {
 }
 
 /// (stored name, shown) of the keys of the open switcher, in the order of `Bindings`.
-pub(crate) const ACTIONS: [(&str, &str); 9] = [
-    ("next", "ถัดไป"),
-    ("previous", "ก่อนหน้า"),
-    ("close", "ปิดหน้าต่าง"),
-    ("minimize", "ย่อหน้าต่าง"),
-    ("fullscreen", "เต็มจอ"),
-    ("quit", "ออกจากแอป"),
-    ("hide", "ซ่อนแอป"),
-    ("cancel", "ยกเลิก"),
-    ("search", "ค้นหา"),
+pub(crate) const ACTIONS: [(&str, (&str, &str)); 9] = [
+    ("next", ("ถัดไป", "Next")),
+    ("previous", ("ก่อนหน้า", "Previous")),
+    ("close", ("ปิดหน้าต่าง", "Close window")),
+    ("minimize", ("ย่อหน้าต่าง", "Minimize")),
+    ("fullscreen", ("เต็มจอ", "Full screen")),
+    ("quit", ("ออกจากแอป", "Quit app")),
+    ("hide", ("ซ่อนแอป", "Hide app")),
+    ("cancel", ("ยกเลิก", "Cancel")),
+    ("search", ("ค้นหา", "Search")),
 ];
 
 /// One optional key per action, Shift being the only modifier.
@@ -156,7 +156,7 @@ pub(crate) fn bindings_from_text(text: &str) -> Bindings {
 }
 
 pub(crate) fn bindings_text(keys: &Bindings) -> String {
-    let part = |(&(name, _), key): (&(&str, &str), &Option<Shortcut>)| {
+    let part = |(&(name, _), key): (&(&str, (&str, &str)), &Option<Shortcut>)| {
         let value = key.map_or_else(String::new, Shortcut::to_text);
         format!("{name}={value}")
     };
