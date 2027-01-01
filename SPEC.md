@@ -120,7 +120,7 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
     repeated lines are dropped; with none left, ⌘Tab.
   - `preview` (false), `previewFade` (true): bools, see Preview.
   - `movePointer`: `never`, `always`, `otherscreen` (only when the chosen window's center is on another screen than
-    the pointer). After a switch that reports no error the pointer is warped to the window's center (AX frame read
+    the pointer). After a switch, also one that reports an AX error, the pointer is warped to the window's center (AX frame read
     then, else the CoreGraphics one from the list). Skipped for windowless entries and unknown frames.
   - `sessionKeys` (string): `name=value` parts joined by commas, e.g. `close=13,hide=shift+4,search=`; names `next`,
     `previous`, `close`, `minimize`, `fullscreen`, `quit`, `hide`, `cancel`, `search`; a value is a key code,

@@ -695,10 +695,11 @@ fn commit() {
             .and_then(|selected| switcher.windows.get(selected))
     {
         remember(window.id);
-        match windows::focus(window) {
-            Err((step, code)) => log(format!("focus error step={step} code={code}")),
-            Ok(()) => move_pointer(window),
+        if let Err((step, code)) = windows::focus(window) {
+            log(format!("focus error step={step} code={code}"));
         }
+        // Also after an error: some windows refuse AXRaise and still come to the front.
+        move_pointer(window);
     }
 }
 
