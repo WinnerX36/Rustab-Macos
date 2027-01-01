@@ -1,4 +1,5 @@
 mod capture;
+mod gesture;
 mod hotkey;
 mod keys;
 mod listing;
@@ -360,6 +361,7 @@ fn start_trusted() {
     hotkey::start();
     DispatchQueue::main().exec_async(|| {
         autoreleasepool(|_| {
+            gesture::configure();
             windows::list(windows::Needs::default());
             panel::warm_up();
         });
@@ -812,6 +814,10 @@ fn move_pointer(window: &Window) {
     }
     // Ends the pause in mouse input that a warp causes.
     CGAssociateMouseAndMouseCursorPosition(true);
+}
+
+fn selected_index() -> Option<usize> {
+    with_switcher(|switcher| switcher.selected)?
 }
 
 fn select(target: impl FnOnce(usize, usize) -> usize) {

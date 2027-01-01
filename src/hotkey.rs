@@ -125,6 +125,8 @@ struct State {
     searching: bool,
     /// The search field has the keyboard, so keys may pass. Until then they are swallowed.
     typing: bool,
+    /// Fingers opened the session, so no modifiers are held for it; means nothing without one.
+    gesture: bool,
 }
 
 impl State {
@@ -136,7 +138,32 @@ impl State {
             recording: false,
             searching: false,
             typing: false,
+            gesture: false,
         }
+    }
+
+    /// What letting go of the modifiers, or lifting the fingers, does to the session.
+    fn release(&mut self) -> Option<Command> {
+        let set = self.session?;
+        if self.searching || set.release == Release::Stay {
+            None
+        } else if set.release == Release::Search {
+            (self.searching, self.typing) = (true, false);
+            Some(Command::Search)
+        } else {
+            self.session = None;
+            Some(Command::Commit)
+        }
+    }
+
+    /// Opens set 1's session for a swipe, unless a session or a recording is under way.
+    fn gesture_open(&mut self, blocked: bool) -> bool {
+        if blocked || self.recording || self.session.is_some() {
+            return false;
+        }
+        self.session = self.config.sets[0];
+        (self.searching, self.gesture) = (false, true);
+        self.session.is_some()
     }
 
     fn owns(&self, key: u16) -> bool {
@@ -260,6 +287,57 @@ pub(crate) fn tap_running() -> bool {
     !tap.is_null() && CGEvent::tap_is_enabled(unsafe { &*tap })
 }
 
+/// Returns the session number, or None when a swipe may not open the switcher.
+pub(crate) fn gesture_open(forward: bool) -> Option<u32> {
+    let blocked = BLOCKED.load(Ordering::SeqCst);
+    let mut state = state();
+    if !state.gesture_open(blocked) {
+        return None;
+    }
+    let session = SESSION.fetch_add(1, Ordering::SeqCst) + 1;
+    crate::gesture::post(Command::Open {
+        set: 0,
+        forward,
+        session,
+    });
+    Some(session)
+}
+
+/// The state, if the session a swipe opened is still the open one.
+fn gesture_session(session: u32) -> Option<MutexGuard<'static, State>> {
+    let state = state();
+    let open = state.gesture && state.session.is_some();
+    (open && SESSION.load(Ordering::SeqCst) == session).then_some(state)
+}
+
+/// False once the session has ended by other means.
+pub(crate) fn gesture_step(session: u32, forward: bool) -> bool {
+    let Some(_state) = gesture_session(session) else {
+        return false;
+    };
+    crate::gesture::post(if forward {
+        Command::Next
+    } else {
+        Command::Prev
+    });
+    true
+}
+
+pub(crate) fn gesture_lift(session: u32) {
+    if let Some(mut state) = gesture_session(session)
+        && let Some(command) = state.release()
+    {
+        post(command);
+    }
+}
+
+pub(crate) fn gesture_cancel(session: u32) {
+    if let Some(mut state) = gesture_session(session) {
+        state.session = None;
+        post(Command::Cancel);
+    }
+}
+
 fn post(command: Command) {
     DispatchQueue::main().exec_async(move || crate::dispatch(command));
 }
@@ -284,20 +362,11 @@ fn decide(
             return outcome(owned, None);
         }
         EventKind::FlagsChanged => {
-            let released = state.session.filter(|set| {
-                !state.searching
-                    && set.release != Release::Stay
-                    && !modifiers.contains(set.shortcut.hold)
-            });
-            let command = released.map(|set| {
-                if set.release == Release::Search {
-                    (state.searching, state.typing) = (true, false);
-                    Command::Search
-                } else {
-                    state.session = None;
-                    Command::Commit
-                }
-            });
+            let released = !state.gesture
+                && state
+                    .session
+                    .is_some_and(|set| !modifiers.contains(set.shortcut.hold));
+            let command = if released { state.release() } else { None };
             return outcome(false, command);
         }
     }
@@ -306,6 +375,7 @@ fn decide(
     // A session without its modifiers means the release was missed (e.g. behind the lock screen).
     let missed = keycode != KEY_ESCAPE
         && !searching
+        && !state.gesture
         && state.session.is_some_and(|set| {
             set.release == Release::Switch && !modifiers.contains(set.shortcut.hold)
         });
@@ -425,7 +495,7 @@ fn decide(
         return outcome(false, None);
     };
     state.session = Some(set);
-    state.searching = false;
+    (state.searching, state.gesture) = (false, false);
     state.set_owned(key, true);
     let open = Command::Open {
         set: index,
@@ -514,10 +584,11 @@ fn handle(kind: EventKind, keycode: i64, modifiers: Modifiers, autorepeat: bool)
     if let Some(Command::Open { session, .. }) = &mut outcome.command {
         *session = SESSION.fetch_add(1, Ordering::SeqCst) + 1;
     }
-    drop(state);
+    // Under the lock, so a swipe on the main thread cannot queue its command out of order.
     if let Some(command) = outcome.command {
         post(command);
     }
+    drop(state);
     outcome.swallow
 }
 
@@ -923,6 +994,52 @@ mod tests {
         // Return switches before the release, as the release would not.
         send(&mut state, KeyDown, TAB, CMD, true, Some(open(0, true)));
         send(&mut state, KeyDown, 36, CMD, true, Some(Command::Commit));
+    }
+
+    #[test]
+    fn gesture_session() {
+        let opened = |release| {
+            let mut state = State::new();
+            state.config.sets[0] = set(CMD, KEY_TAB, release);
+            assert!(state.gesture_open(false));
+            state
+        };
+        // Keys and modifiers without the shortcut's hold neither cancel nor commit.
+        let mut state = opened(Release::Switch);
+        send(&mut state, FlagsChanged, 0, CMD, false, None);
+        send(&mut state, FlagsChanged, 0, NONE, false, None);
+        send(&mut state, KeyDown, 0, NONE, true, None);
+        send(&mut state, KeyDown, TAB, NONE, true, Some(Command::Next));
+        assert!(!state.gesture_open(false), "already open");
+        assert_eq!(state.release(), Some(Command::Commit));
+        assert_eq!(state.release(), None);
+        let mut state = opened(Release::Switch);
+        send(&mut state, KeyDown, 53, NONE, true, Some(Command::Cancel));
+        assert_eq!(state.release(), None);
+        assert_eq!(opened(Release::Stay).release(), None);
+        let mut state = opened(Release::Search);
+        assert_eq!(state.release(), Some(Command::Search));
+        assert_eq!(state.release(), None);
+        assert!(state.session.is_some());
+
+        assert!(!State::new().gesture_open(true), "blocked");
+        let mut state = State::new();
+        state.recording = true;
+        assert!(!state.gesture_open(false), "recording");
+        // The next keyboard session commits on release again.
+        let mut state = opened(Release::Switch);
+        state.session = None;
+        send(&mut state, KeyDown, TAB, CMD, true, Some(open(0, true)));
+        send(
+            &mut state,
+            FlagsChanged,
+            0,
+            NONE,
+            false,
+            Some(Command::Commit),
+        );
+        // No session of this number is open.
+        assert!(super::gesture_session(u32::MAX).is_none());
     }
 
     #[test]

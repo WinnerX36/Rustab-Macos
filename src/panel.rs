@@ -235,6 +235,13 @@ choice!(Theme, ByStyle,
     Light = "light", "สว่าง", "Light";
     Dark = "dark", "มืด", "Dark";
 );
+choice!(Gesture, Off,
+    Off = "off", "ปิด", "Off";
+    ThreeHorizontal = "3h", "3 นิ้ว ซ้าย/ขวา", "3 fingers horizontal";
+    ThreeVertical = "3v", "3 นิ้ว ขึ้น/ลง", "3 fingers vertical";
+    FourHorizontal = "4h", "4 นิ้ว ซ้าย/ขวา", "4 fingers horizontal";
+    FourVertical = "4v", "4 นิ้ว ขึ้น/ลง", "4 fingers vertical";
+);
 choice!(TitleText, Window,
     Window = "window", "ชื่อหน้าต่าง", "Window title";
     App = "app", "ชื่อแอป", "App name";

@@ -52,6 +52,15 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
   the tile under it shows buttons: quit app, close window, minimize, full screen (top-left; Titles: end of the row).
   They work with both mouse options off, fire on mouse-up on the same button of the same entry, never switch, and
   ignore the second click of a double-click.
+- Trackpad swipe (`gesture`, off): exactly that many fingers (resting thumbs not counted) moving along the
+  chosen axis past a start threshold open the switcher with set 1's options; right or down is next, left or up is
+  previous. Further travel moves one step per fixed distance, both ways. Lifting all fingers, or all but one, does
+  what releasing set 1's modifiers does (switch, stay open, search); fewer fingers than the count but two or more
+  holds without stepping. Keys work as usual meanwhile, without modifiers; after a cancel, lifting does nothing.
+  An extra finger or mostly other-axis movement before opening drops the swipe. Nothing happens in a disabled app,
+  while recording a shortcut or while a session is open. Touches already down when it is enabled are ignored.
+  `haptics` (false) gives an alignment tap on each selection change the swipe causes. macOS's own swipe with the
+  same fingers still reacts.
 - Disabled apps: while a listed app is in front (`bundle.id | fullscreen`: only while it is full screen) the
   shortcuts do not open the switcher. Updated on app activation and exit, Space change and list change.
 - Lists windows on the current Space (front to back), then windows on other Spaces (full-screen ones included),
@@ -140,6 +149,7 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
     `previous`, `close`, `minimize`, `fullscreen`, `quit`, `hide`, `cancel`, `search`; a value is a key code,
     `shift+` code, or empty (no key). A missing or unusable part is the default, unless another part took that key;
     of two parts on one key the later wins.
+  - `gesture`: `off`, `3h`, `3v`, `4h`, `4v` (fingers, axis). `haptics` (bool, default false). See Trackpad swipe.
   - `arrows` (true), `vim` (false), `actionKeys` (true), `searchKey` (true), `mouseHover` (false), `mouseClick` (true): bools.
   - `disabledApps` (string, empty): one rule per line, `bundle.id` or `bundle.id | fullscreen`.
 - Styles:
@@ -150,7 +160,7 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
 - Settings window: one non-resizable panel, created on first use and reused, closed with its button or Esc.
   Tabs "ทั่วไป" (start at login showing the real SMAppService state, menu bar icon, language, background
   capture, export, import, reset), "หน้าตา" (appearance, status icons, badges, tile buttons), "หน้าต่าง" (which windows), "ปุ่ม" (shortcuts, key groups, mouse, disabled apps), "ปุ่มคำสั่ง" (one button per rebindable action: press it, then a
-  key; Esc ends, Backspace clears) and "การแสดง" (screen, delay, pointer, fade, preview); it shows the stored values each time it opens and
+  key; Esc ends, Backspace clears) and "การแสดง" (screen, delay, pointer, fade, preview, trackpad swipe and haptics); it shows the stored values each time it opens and
   follows the menu. Recording a shortcut ends with Esc, a tab or set change, or the window losing focus. The text lists are saved on every change; "เพิ่มแอป…" appends the bundle IDs of apps chosen
   from /Applications (system apps included). In the text view Tab leaves the field and Esc closes the window. A main menu with an Edit
   menu (never drawn) provides the editing shortcuts.
@@ -161,6 +171,9 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
   keys, and posts `Command`s in order to the main queue with dispatch2. No AX, AppKit, blocking or
   allocation-heavy work in the callback. On tapDisabledByTimeout/UserInput: re-enable tap, cancel an open session.
   Every swallowed keyDown has its keyUp swallowed. Main ends the session on every close it starts.
+- `src/gesture.rs`: a pure swipe recognizer and, only while `gesture` is on, a listen-only CGEventTap for gesture
+  events on the main run loop (NSTouch is main-thread). It drives the session state in `hotkey.rs`. On
+  tapDisabledByTimeout/UserInput: re-enable and cancel a swipe's open session.
 - `src/keys.rs`: shortcuts, their stored text and labels.
 - `src/windows.rs`: `list(Needs) -> Vec<Window>` (extra queries only when a setting needs them) and `focus(&Window)`. Queried on demand only. Window actions run on their own thread; close polls up to 10 s for the window to go.
   CGWindowListCopyWindowInfo (on-screen only, exclude desktop elements), keep layer 0, gives window ID, pid and order.

@@ -31,7 +31,7 @@ use crate::listing::{
     Windowless,
 };
 use crate::panel::{
-    Delay, Language, MenuIcon, ShowOn, Size, Style, Theme, TitleText, Truncation, rect,
+    Delay, Gesture, Language, MenuIcon, ShowOn, Size, Style, Theme, TitleText, Truncation, rect,
 };
 use crate::{MenuTarget, tr};
 
@@ -58,6 +58,7 @@ const SETS_KEY: &str = "sets";
 const DISABLED_KEY: &str = "disabledApps";
 const SESSION_KEYS_KEY: &str = "sessionKeys";
 const MOVE_POINTER_KEY: &str = "movePointer";
+const GESTURE_KEY: &str = "gesture";
 const MAX_SETS: usize = 9;
 const KEY_ESCAPE: u16 = 53;
 const KEY_BACKSPACE: u16 = 51;
@@ -89,8 +90,9 @@ const TOGGLES: [((&str, &str), &str, bool); 6] = [
     (("คลิกเมาส์เพื่อสลับ", "Click to switch"), "mouseClick", true),
 ];
 /// More checkboxes: (label, key, default), in the order of `Options::load`. The first is on the
-/// display tab, the last two as well, the rest on the look tab.
-const FLAGS: [((&str, &str), &str, bool); 10] = [
+/// display tab, as are `DISPLAY_FLAGS..=HAPTICS_FLAG`; `BACKGROUND_FLAG` is on the general tab, the
+/// rest on the look tab.
+const FLAGS: [((&str, &str), &str, bool); 11] = [
     (("ค่อย ๆ จางเมื่อปิด", "Fade out on close"), "fadeOut", false),
     (("เลข Space", "Space number"), "spaceNumbers", true),
     (("ไอคอนเต็มจอ", "Full-screen icon"), "fullScreenIcon", true),
@@ -121,6 +123,11 @@ const FLAGS: [((&str, &str), &str, bool); 10] = [
         true,
     ),
     (
+        ("สั่นตอบสนองเมื่อปัด", "Haptic feedback on swipe"),
+        "haptics",
+        false,
+    ),
+    (
         (
             "จับภาพเบื้องหลัง (ใช้พลังงานมากขึ้น)",
             "Capture in background (uses more power)",
@@ -130,7 +137,8 @@ const FLAGS: [((&str, &str), &str, bool); 10] = [
     ),
 ];
 /// The flag of the General tab, last in `FLAGS`.
-const BACKGROUND_FLAG: usize = 9;
+const BACKGROUND_FLAG: usize = 10;
+const HAPTICS_FLAG: usize = 9;
 /// Where the flags of the display tab start again in `FLAGS`.
 const DISPLAY_FLAGS: usize = 7;
 /// Popup tags on the keys tab.
@@ -145,6 +153,8 @@ fn record_prompt() -> &'static str {
 const LOOK_ROWS: usize = 5;
 const LIST_ROWS: usize = 8;
 const DISPLAY_ROWS: usize = 3;
+/// The trackpad popup, also on the display tab.
+const GESTURE_ROWS: usize = 1;
 const MENU_ICON_KEY: &str = "menuIcon";
 const LANGUAGE_KEY: &str = "language";
 /// Far above any real settings file.
@@ -157,7 +167,7 @@ enum Kind {
 }
 
 /// Every stored option: what export, import and reset cover.
-const KEYS: [(&str, Kind); 40] = {
+const KEYS: [(&str, Kind); 42] = {
     use Kind::{Bool, Text};
     [
         (STYLE_KEY, Text),
@@ -182,6 +192,7 @@ const KEYS: [(&str, Kind); 40] = {
         (DISABLED_KEY, Text),
         (SESSION_KEYS_KEY, Text),
         (MOVE_POINTER_KEY, Text),
+        (GESTURE_KEY, Text),
         (MENU_ICON_KEY, Text),
         (LANGUAGE_KEY, Text),
         (TOGGLES[0].1, Bool),
@@ -200,6 +211,7 @@ const KEYS: [(&str, Kind); 40] = {
         (FLAGS[7].1, Bool),
         (FLAGS[8].1, Bool),
         (FLAGS[9].1, Bool),
+        (FLAGS[10].1, Bool),
     ]
 };
 
@@ -371,6 +383,15 @@ pub(crate) fn mouse() -> (bool, bool) {
     (hover, click)
 }
 
+pub(crate) fn gesture() -> Gesture {
+    Gesture::from_name(string(GESTURE_KEY).as_deref())
+}
+
+pub(crate) fn haptics() -> bool {
+    let (_, key, default) = FLAGS[HAPTICS_FLAG];
+    flag(key, default)
+}
+
 pub(crate) fn disabled_apps() -> String {
     string(DISABLED_KEY).unwrap_or_default()
 }
@@ -420,6 +441,7 @@ impl Options {
             tile_buttons,
             preview,
             preview_fade,
+            _,
             background_capture,
         ] = FLAGS.map(|(_, key, default)| flag(key, default));
         Options {
@@ -454,7 +476,7 @@ struct Row {
     current: usize,
 }
 
-fn rows(options: Options, rules: &Rules) -> [Row; 18] {
+fn rows(options: Options, rules: &Rules) -> [Row; 19] {
     macro_rules! row {
         ($label:expr, $key:ident, $kind:ident, $value:expr) => {
             Row {
@@ -521,6 +543,12 @@ fn rows(options: Options, rules: &Rules) -> [Row; 18] {
             MOVE_POINTER_KEY,
             MovePointer,
             options.move_pointer
+        ),
+        row!(
+            tr("ปัดแทร็กแพด", "Trackpad swipe"),
+            GESTURE_KEY,
+            Gesture,
+            gesture()
         ),
         row!(
             tr("ไอคอนแถบเมนู", "Menu bar icon"),
@@ -607,6 +635,7 @@ pub(crate) fn set_choice(popup: &NSPopUpButton) {
         match row.key {
             MENU_ICON_KEY => crate::apply_icon(),
             LANGUAGE_KEY => apply(),
+            GESTURE_KEY => crate::gesture::configure(),
             _ => {}
         }
     }
@@ -1010,6 +1039,7 @@ fn apply() {
     crate::refresh_blocked();
     crate::apply_icon();
     crate::capture::configure();
+    crate::gesture::configure();
     // Later: the caller is usually an action of the window that goes.
     DispatchQueue::main().exec_async(|| autoreleasepool(|_| rebuild()));
 }
@@ -1698,13 +1728,37 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
     );
     let mut flags = vec![flag_box(0, y - 28.0, &display)];
     flags.append(&mut look_flags);
-    flags.extend((DISPLAY_FLAGS..BACKGROUND_FLAG).map(|tag| {
+    flags.extend((DISPLAY_FLAGS..HAPTICS_FLAG).map(|tag| {
         flag_box(
             tag,
             y - 28.0 - 24.0 * (tag + 1 - DISPLAY_FLAGS) as f64,
             &display,
         )
     }));
+    let y = add_popups(
+        &display,
+        y - 76.0,
+        LOOK_ROWS + LIST_ROWS + DISPLAY_ROWS,
+        rows.by_ref().take(GESTURE_ROWS),
+        &mut popups,
+        target,
+        mtm,
+    );
+    let hint = label(
+        tr(
+            "macOS ยังตอบสนองการปัดด้วยจำนวนนิ้วเดียวกัน ให้เปลี่ยนที่\nSystem Settings > Trackpad > More Gestures",
+            "macOS's swipe with the same fingers also reacts: change it in\nSystem Settings > Trackpad > More Gestures",
+        ),
+        y - 40.0,
+        &display,
+        mtm,
+    );
+    hint.setFrameSize(NSSize::new(hint.frame().size.width, 34.0));
+    hint.setAlignment(NSTextAlignment::Center);
+    hint.setFont(Some(&NSFont::systemFontOfSize(
+        NSFont::smallSystemFontSize(),
+    )));
+    flags.push(flag_box(HAPTICS_FLAG, y - 68.0, &display));
 
     let login = checkbox(
         tr("เปิดเองตอน login", "Start at login"),
@@ -1722,7 +1776,7 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
     let y = add_popups(
         &first_tab,
         top - 56.0,
-        LOOK_ROWS + LIST_ROWS + DISPLAY_ROWS,
+        LOOK_ROWS + LIST_ROWS + DISPLAY_ROWS + GESTURE_ROWS,
         rows,
         &mut popups,
         target,
