@@ -475,12 +475,9 @@ pub fn focus(window: &Window) -> Result<(), (&'static str, i32)> {
         // A false result is not final: the focus calls below may still bring the app up.
         app.unhide();
     }
-    if window.other_space {
+    // A window listed from another Space has no element, even if its Space is showing by now.
+    let Some(element) = window.element.as_ref().filter(|_| !window.other_space) else {
         return focus_other_space(window);
-    }
-    // Only other-Space windows lack an element.
-    let Some(element) = &window.element else {
-        return Ok(());
     };
     let mut first_error = None;
     let mut record_error = |step, error: AXError| {
@@ -635,9 +632,13 @@ fn window_gone(app: &AXUIElement, id: u32) -> bool {
             .and_then(array)
             .is_some_and(|windows| {
                 !windows.iter().any(|element| {
-                    element
-                        .downcast::<AXUIElement>()
-                        .is_ok_and(|element| window_id(&element).is_none_or(|found| found == id))
+                    element.downcast::<AXUIElement>().is_ok_and(|element| {
+                        // No answer could be this window; no ID (Finder's desktop) cannot.
+                        match lookup_id(&element) {
+                            Ok(found) => found == id,
+                            Err(error) => error == AXError::CannotComplete,
+                        }
+                    })
                 })
             })
 }
@@ -765,10 +766,18 @@ fn ax_size(element: &AXUIElement) -> Option<(f64, f64)> {
 }
 
 fn window_id(element: &AXUIElement) -> Option<u32> {
+    lookup_id(element).ok().filter(|&id| id != 0)
+}
+
+fn lookup_id(element: &AXUIElement) -> Result<u32, AXError> {
     let mut id: CGWindowID = 0;
     // SAFETY: element is a valid AX element and id is a valid out pointer.
     let error = unsafe { _AXUIElementGetWindow(element, &mut id) };
-    (error == AXError::Success && id != 0).then_some(id)
+    if error == AXError::Success {
+        Ok(id)
+    } else {
+        Err(error)
+    }
 }
 
 struct CgWindow {

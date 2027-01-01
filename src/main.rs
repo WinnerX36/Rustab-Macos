@@ -651,6 +651,8 @@ fn close() -> Option<Switcher> {
 fn commit() {
     if let Some(switcher) = close()
         && !switcher.dismissed
+        // Still pressing a tile button, which never switches.
+        && !matches!(switcher.pressed, Some((_, Some(_))))
         && let Some(window) = switcher
             .selected
             .and_then(|selected| switcher.windows.get(selected))
@@ -804,8 +806,10 @@ fn act(entry: (u32, i32), action: windows::Action) {
         if window.pid as u32 == std::process::id() || !windows::act(window, action, done) {
             return unavailable();
         }
-        let dismissed = matches!(action, windows::Action::Minimize) && !window.minimized;
-        switcher.set_dismissed(|window| (window.id, window.pid) == entry, dismissed);
+        if matches!(action, windows::Action::Minimize) {
+            let dismissed = !window.minimized;
+            switcher.set_dismissed(|window| (window.id, window.pid) == entry, dismissed);
+        }
     });
 }
 
@@ -819,7 +823,12 @@ fn acted(session: u32, id: u32, done: windows::Done) {
             unavailable();
         }
         windows::Done::Gone => remove(|window| window.id == id),
-        windows::Done::Minimized(on) => change(|w| w.id == id, |w| w.minimized = on),
+        windows::Done::Minimized(on) => {
+            if !on {
+                with_switcher(|switcher| switcher.set_dismissed(|window| window.id == id, false));
+            }
+            change(|w| w.id == id, |w| w.minimized = on);
+        }
         windows::Done::Spaces => change(
             |w| w.id != 0 && !w.minimized && !w.hidden,
             |w| w.other_space = windows::on_other_space(w.id),
