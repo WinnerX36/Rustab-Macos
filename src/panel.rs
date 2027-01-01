@@ -5,10 +5,10 @@ use objc2::runtime::AnyObject;
 use objc2::{AllocAnyThread, MainThreadMarker, MainThreadOnly, msg_send};
 use objc2_app_kit::{
     NSAccessibility, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua,
-    NSBackingStoreType, NSColor, NSEvent, NSFont, NSImage, NSImageScaling, NSImageView,
-    NSLineBreakMode, NSPanel, NSPopUpMenuWindowLevel, NSRunningApplication, NSScreen, NSTextField,
-    NSView, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAppearanceNameDarkAqua, NSBackingStoreType, NSColor, NSEvent, NSFont, NSImage,
+    NSImageScaling, NSImageView, NSLineBreakMode, NSPanel, NSPopUpMenuWindowLevel,
+    NSRunningApplication, NSScreen, NSTextField, NSView, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
@@ -28,6 +28,42 @@ const MIN_THUMB_HEIGHT: f64 = 60.0;
 const MIN_THUMB_WIDTH: f64 = 120.0;
 const MAX_THUMB_WIDTH: f64 = 320.0;
 const LARGE_ICON: f64 = 96.0;
+const LIST_PADDING: f64 = 8.0;
+const LIST_RADIUS: f64 = 16.0;
+const ROW_HEIGHT: f64 = 42.0;
+const ROW_PADDING: f64 = 10.0;
+const ROW_ICON: f64 = 26.0;
+const ROW_ICON_GAP: f64 = 10.0;
+const ROW_FONT: f64 = 18.0;
+const MIN_LIST_WIDTH: f64 = 320.0;
+const MAX_LIST_WIDTH: f64 = 640.0;
+
+/// The look of the switcher.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum Style {
+    #[default]
+    Thumbnails,
+    Titles,
+}
+
+impl Style {
+    /// Stored preference value and menu title.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Style::Thumbnails => "Thumbnails",
+            Style::Titles => "Titles",
+        }
+    }
+
+    /// Unknown and missing values fall back to thumbnails.
+    pub(crate) fn from_name(name: Option<&str>) -> Style {
+        if name == Some(Style::Titles.name()) {
+            Style::Titles
+        } else {
+            Style::default()
+        }
+    }
+}
 
 /// Tile frame with a top-left origin inside the panel.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -130,6 +166,30 @@ fn layout(sizes: &[(f64, f64)], max: (f64, f64), selected: Option<usize>) -> Lay
     }
 }
 
+/// One page of equal rows; `widest` is the longest row content over all windows.
+fn title_layout(count: usize, widest: f64, max: (f64, f64), selected: Option<usize>) -> Layout {
+    let width = (widest + 2.0 * LIST_PADDING)
+        .clamp(MIN_LIST_WIDTH, MAX_LIST_WIDTH)
+        .min(max.0);
+    let fitting = (((max.1 - 2.0 * LIST_PADDING) / ROW_HEIGHT) as usize).max(1);
+    let first = selected.unwrap_or(0) / fitting * fitting;
+    let visible = count.saturating_sub(first).min(fitting);
+    let tiles = (0..visible)
+        .map(|row| Frame {
+            x: LIST_PADDING,
+            y: LIST_PADDING + row as f64 * ROW_HEIGHT,
+            w: width - 2.0 * LIST_PADDING,
+            h: ROW_HEIGHT,
+        })
+        .collect();
+    Layout {
+        size: (width, visible as f64 * ROW_HEIGHT + 2.0 * LIST_PADDING),
+        thumb_height: 0.0,
+        first,
+        tiles,
+    }
+}
+
 struct Item {
     title: String,
     minimized: bool,
@@ -151,6 +211,9 @@ struct Ui {
     selected: Option<usize>,
     first: usize,
     thumb_height: f64,
+    style: Style,
+    /// Width of the longest title row; only used by the title list.
+    widest: f64,
     max: (f64, f64),
     screen: NSRect,
     /// Backing scale of that screen.
@@ -180,7 +243,7 @@ pub(crate) fn warm_up() {
 pub(crate) type Request = (usize, u32, usize, usize);
 
 /// Shows the panel with icons and returns the thumbnails it wants.
-pub(crate) fn show(windows: &[Window], selected: Option<usize>) -> Vec<Request> {
+pub(crate) fn show(windows: &[Window], selected: Option<usize>, style: Style) -> Vec<Request> {
     let mtm = MainThreadMarker::new().expect("main thread");
     let mut ui = UI.take().unwrap_or_else(|| Box::new(create(mtm)));
     let Some((screen, scale)) = screen(mtm) else {
@@ -202,10 +265,26 @@ pub(crate) fn show(windows: &[Window], selected: Option<usize>) -> Vec<Request> 
             thumbnail: None,
         })
         .collect();
+    ui.style = style;
+    ui.widest = match style {
+        Style::Thumbnails => 0.0,
+        Style::Titles => ui
+            .items
+            .iter()
+            .map(|item| {
+                let label = title_label(&item.title, style, mtm);
+                let badge = if item.minimized { BADGE + 6.0 } else { 0.0 };
+                2.0 * ROW_PADDING + ROW_ICON + ROW_ICON_GAP + label.frame().size.width + badge
+            })
+            .fold(0.0, f64::max)
+            .ceil(),
+    };
+    apply_style(&ui.panel, &ui.effect, style);
     rebuild(&mut ui, mtm);
     ui.panel.orderFrontRegardless();
     let requests = windows
         .iter()
+        .filter(|_| style == Style::Thumbnails)
         .enumerate()
         .filter(|(_, window)| !window.minimized)
         .map(|(index, window)| {
@@ -222,8 +301,7 @@ pub(crate) fn show(windows: &[Window], selected: Option<usize>) -> Vec<Request> 
 pub(crate) fn update(selected: Option<usize>) {
     with_ui(|ui| {
         let old = std::mem::replace(&mut ui.selected, selected);
-        let sizes: Vec<_> = ui.items.iter().map(|item| item.size).collect();
-        if layout(&sizes, ui.max, selected).first != ui.first {
+        if current_layout(ui).first != ui.first {
             rebuild(ui, MainThreadMarker::new().expect("main thread"));
             return;
         }
@@ -232,7 +310,7 @@ pub(crate) fn update(selected: Option<usize>) {
                 .and_then(|index| index.checked_sub(ui.first))
                 .and_then(|offset| ui.tiles.get(offset))
             {
-                set_selected(&tile.view, on);
+                set_selected(&tile.view, on, ui.style);
             }
         }
     });
@@ -296,14 +374,21 @@ fn style_layer(view: &NSView, radius: f64, border: f64, color: &NSColor, fill: &
     }
 }
 
-fn set_selected(view: &NSView, selected: bool) {
+fn set_selected(view: &NSView, selected: bool, style: Style) {
     let clear = NSColor::clearColor();
+    let (radius, border) = match style {
+        Style::Thumbnails => (16.0, 3.0),
+        Style::Titles => (6.0, 2.0),
+    };
     if selected {
-        let accent = NSColor::controlAccentColor();
+        let accent = match style {
+            Style::Thumbnails => NSColor::controlAccentColor(),
+            Style::Titles => NSColor::colorWithSRGBRed_green_blue_alpha(0.45, 0.72, 1.0, 1.0),
+        };
         let fill = accent.colorWithAlphaComponent(0.25);
-        style_layer(view, 16.0, 3.0, &accent, &fill);
+        style_layer(view, radius, border, &accent, &fill);
     } else {
-        style_layer(view, 16.0, 0.0, &clear, &clear);
+        style_layer(view, radius, 0.0, &clear, &clear);
     }
     view.setAccessibilitySelected(selected);
 }
@@ -328,15 +413,9 @@ fn create(mtm: MainThreadMarker) -> Ui {
     panel.setOpaque(false);
     panel.setHasShadow(true);
     panel.setHidesOnDeactivate(false);
-    // SAFETY: NSAppearanceNameAqua is an immutable AppKit constant.
-    let aqua = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua });
-    panel.setAppearance(aqua.as_deref());
 
     let effect = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
-    effect.setMaterial(NSVisualEffectMaterial::Popover);
     effect.setState(NSVisualEffectState::Active);
-    let border = NSColor::colorWithWhite_alpha(1.0, 0.6);
-    style_layer(&effect, PANEL_RADIUS, 1.0, &border, &NSColor::clearColor());
     panel.setContentView(Some(&effect));
 
     Ui {
@@ -347,10 +426,37 @@ fn create(mtm: MainThreadMarker) -> Ui {
         selected: None,
         first: 0,
         thumb_height: THUMB_HEIGHT,
+        style: Style::default(),
+        widest: 0.0,
         max: (0.0, 0.0),
         screen: frame,
         scale: 1.0,
     }
+}
+
+/// The panel is reused, so every open sets the whole look.
+fn apply_style(panel: &NSPanel, effect: &NSVisualEffectView, style: Style) {
+    // SAFETY: the appearance names are immutable AppKit constants.
+    let (appearance, material, radius, border) = unsafe {
+        match style {
+            Style::Thumbnails => (
+                NSAppearanceNameAqua,
+                NSVisualEffectMaterial::Popover,
+                PANEL_RADIUS,
+                0.6,
+            ),
+            Style::Titles => (
+                NSAppearanceNameDarkAqua,
+                NSVisualEffectMaterial::Sidebar,
+                LIST_RADIUS,
+                0.2,
+            ),
+        }
+    };
+    panel.setAppearance(NSAppearance::appearanceNamed(appearance).as_deref());
+    effect.setMaterial(material);
+    let border = NSColor::colorWithWhite_alpha(1.0, border);
+    style_layer(effect, radius, 1.0, &border, &NSColor::clearColor());
 }
 
 /// Visible frame and backing scale of the screen under the pointer, else the main screen.
@@ -370,12 +476,21 @@ fn screen(mtm: MainThreadMarker) -> Option<(NSRect, f64)> {
     Some((screen.visibleFrame(), screen.backingScaleFactor()))
 }
 
+fn current_layout(ui: &Ui) -> Layout {
+    match ui.style {
+        Style::Thumbnails => {
+            let sizes: Vec<_> = ui.items.iter().map(|item| item.size).collect();
+            layout(&sizes, ui.max, ui.selected)
+        }
+        Style::Titles => title_layout(ui.items.len(), ui.widest, ui.max, ui.selected),
+    }
+}
+
 fn rebuild(ui: &mut Ui, mtm: MainThreadMarker) {
     for tile in ui.tiles.drain(..) {
         tile.view.removeFromSuperview();
     }
-    let sizes: Vec<_> = ui.items.iter().map(|item| item.size).collect();
-    let layout = layout(&sizes, ui.max, ui.selected);
+    let layout = current_layout(ui);
     ui.first = layout.first;
     ui.thumb_height = layout.thumb_height;
 
@@ -392,8 +507,9 @@ fn rebuild(ui: &mut Ui, mtm: MainThreadMarker) {
             &ui.items[index],
             rect(frame.x, height - frame.y - frame.h, frame.w, frame.h),
             layout.thumb_height,
+            ui.style,
         );
-        set_selected(&tile.view, ui.selected == Some(index));
+        set_selected(&tile.view, ui.selected == Some(index), ui.style);
         ui.effect.addSubview(&tile.view);
         ui.tiles.push(tile);
     }
@@ -432,31 +548,64 @@ fn set_picture(
     }
 }
 
-fn create_tile(mtm: MainThreadMarker, item: &Item, frame: NSRect, thumb_height: f64) -> Tile {
+/// A single-line title label, sized to its text.
+fn title_label(title: &str, style: Style, mtm: MainThreadMarker) -> Retained<NSTextField> {
+    let (size, color) = match style {
+        Style::Thumbnails => (17.0, NSColor::labelColor()),
+        Style::Titles => (ROW_FONT, NSColor::whiteColor()),
+    };
+    let label = NSTextField::labelWithString(&NSString::from_str(title), mtm);
+    label.setFont(Some(&NSFont::systemFontOfSize(size)));
+    label.setTextColor(Some(&color));
+    label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    label.setMaximumNumberOfLines(1);
+    label.sizeToFit();
+    label
+}
+
+fn create_tile(
+    mtm: MainThreadMarker,
+    item: &Item,
+    frame: NSRect,
+    thumb_height: f64,
+    style: Style,
+) -> Tile {
     let view = NSView::initWithFrame(NSView::alloc(mtm), frame);
     let area = (frame.size.width - 2.0 * TILE_PADDING, thumb_height);
-    let header_y = TILE_PADDING + thumb_height + HEADER_GAP;
+    let (padding, icon_side, icon_gap, header_y) = match style {
+        Style::Thumbnails => (
+            TILE_PADDING,
+            ICON,
+            6.0,
+            TILE_PADDING + thumb_height + HEADER_GAP,
+        ),
+        Style::Titles => (
+            ROW_PADDING,
+            ROW_ICON,
+            ROW_ICON_GAP,
+            (frame.size.height - ROW_ICON) / 2.0,
+        ),
+    };
 
     let icon = image_view(
         mtm,
-        rect(TILE_PADDING, header_y, ICON, ICON),
+        rect(padding, header_y, icon_side, icon_side),
         item.icon.as_deref(),
     );
     view.addSubview(&icon);
 
     let badge = if item.minimized { BADGE + 6.0 } else { 0.0 };
-    let title = NSString::from_str(&item.title);
-    let label = NSTextField::labelWithString(&title, mtm);
+    let label = title_label(&item.title, style, mtm);
+    let title_height = match style {
+        Style::Thumbnails => TITLE_HEIGHT,
+        Style::Titles => label.frame().size.height,
+    };
     label.setFrame(rect(
-        TILE_PADDING + ICON + 6.0,
-        header_y + (ICON - TITLE_HEIGHT) / 2.0,
-        (area.0 - ICON - 6.0 - badge).max(0.0),
-        TITLE_HEIGHT,
+        padding + icon_side + icon_gap,
+        header_y + (icon_side - title_height) / 2.0,
+        (frame.size.width - 2.0 * padding - icon_side - icon_gap - badge).max(0.0),
+        title_height,
     ));
-    label.setFont(Some(&NSFont::systemFontOfSize(17.0)));
-    label.setTextColor(Some(&NSColor::labelColor()));
-    label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-    label.setMaximumNumberOfLines(1);
     view.addSubview(&label);
 
     if item.minimized {
@@ -467,8 +616,8 @@ fn create_tile(mtm: MainThreadMarker, item: &Item, frame: NSRect, thumb_height: 
         let badge = image_view(
             mtm,
             rect(
-                frame.size.width - TILE_PADDING - BADGE,
-                header_y + (ICON - BADGE) / 2.0,
+                frame.size.width - padding - BADGE,
+                header_y + (icon_side - BADGE) / 2.0,
                 BADGE,
                 BADGE,
             ),
@@ -478,7 +627,9 @@ fn create_tile(mtm: MainThreadMarker, item: &Item, frame: NSRect, thumb_height: 
     }
 
     let picture = image_view(mtm, rect(0.0, 0.0, 0.0, 0.0), None);
-    if let Some(image) = &item.thumbnail {
+    if style == Style::Titles {
+        // No picture: the row is only icon and title.
+    } else if let Some(image) = &item.thumbnail {
         set_picture(&picture, image, fit(item.size, area), area, true);
     } else if let Some(image) = &item.icon {
         let side = LARGE_ICON.min(area.0).min(area.1);
@@ -566,6 +717,34 @@ mod tests {
         assert_eq!(widths[1], MIN_THUMB_WIDTH + 2.0 * TILE_PADDING);
         assert!((widths[2] - (THUMB_HEIGHT * 1.6 + 2.0 * TILE_PADDING)).abs() < 0.001);
         check(&layout(&sizes, (200.0, 750.0), None), (200.0, 750.0));
+    }
+
+    #[test]
+    fn title_rows() {
+        let one = title_layout(1, 400.0, MAX, Some(0));
+        check(&one, MAX);
+        assert_eq!(one.tiles.len(), 1);
+        assert_eq!(one.size, (416.0, ROW_HEIGHT + 2.0 * LIST_PADDING));
+
+        assert_eq!(title_layout(3, 10.0, MAX, None).size.0, MIN_LIST_WIDTH);
+        assert_eq!(title_layout(3, 5000.0, MAX, None).size.0, MAX_LIST_WIDTH);
+        assert_eq!(title_layout(3, 5000.0, (200.0, 750.0), None).size.0, 200.0);
+
+        // 17 rows fit in 750 points.
+        let paged = title_layout(40, 400.0, MAX, Some(39));
+        check(&paged, MAX);
+        assert_eq!((paged.first, paged.tiles.len()), (34, 6));
+        let first = title_layout(40, 400.0, MAX, Some(16));
+        assert_eq!((first.first, first.tiles.len()), (0, 17));
+        assert_eq!(title_layout(40, 400.0, MAX, Some(17)).first, 17);
+    }
+
+    #[test]
+    fn unknown_style_is_thumbnails() {
+        assert_eq!(Style::from_name(Some("Titles")), Style::Titles);
+        assert_eq!(Style::from_name(Some("Thumbnails")), Style::Thumbnails);
+        assert_eq!(Style::from_name(Some("grid")), Style::Thumbnails);
+        assert_eq!(Style::from_name(None), Style::Thumbnails);
     }
 
     #[test]

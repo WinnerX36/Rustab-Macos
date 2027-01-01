@@ -131,7 +131,7 @@ pub(crate) fn start(requests: Vec<Request>, started: Instant) {
     // SAFETY: the block matches the completion signature and is copied by the framework.
     unsafe {
         SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
-            true, true, &handler,
+            true, false, &handler,
         );
     }
 }

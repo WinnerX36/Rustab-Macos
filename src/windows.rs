@@ -1,16 +1,20 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::thread;
 
-use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
+use objc2_app_kit::{
+    NSApplicationActivationOptions, NSApplicationActivationPolicy, NSRunningApplication,
+    NSWorkspace,
+};
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGRect, CGSize,
 };
 use objc2_core_graphics::{
     CGRectMakeWithDictionaryRepresentation, CGWindowID, CGWindowListCopyWindowInfo,
-    CGWindowListOption, kCGWindowBounds, kCGWindowLayer, kCGWindowNumber, kCGWindowOwnerPID,
+    CGWindowListOption, kCGWindowBounds, kCGWindowLayer, kCGWindowName, kCGWindowNumber,
+    kCGWindowOwnerPID,
 };
 
 // SAFETY: Private ApplicationServices symbol; signature matches `AXError _AXUIElementGetWindow(AXUIElementRef, CGWindowID *)`.
@@ -18,14 +22,45 @@ unsafe extern "C" {
     fn _AXUIElementGetWindow(element: &AXUIElement, window_id: *mut CGWindowID) -> AXError;
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct ProcessSerialNumber {
+    high: u32,
+    low: u32,
+}
+
+// SAFETY: private SkyLight symbols and the deprecated GetProcessForPID, with their C signatures.
+#[link(name = "SkyLight", kind = "framework")]
+unsafe extern "C" {
+    fn SLSMainConnectionID() -> i32;
+    fn SLSCopySpacesForWindows(cid: i32, mask: i32, window_ids: &CFArray) -> *mut CFArray;
+    fn _SLPSSetFrontProcessWithOptions(
+        psn: *const ProcessSerialNumber,
+        window_id: CGWindowID,
+        mode: u32,
+    ) -> i32;
+    fn SLPSPostEventRecordTo(psn: *const ProcessSerialNumber, bytes: *const u8) -> i32;
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn GetProcessForPID(pid: i32, psn: *mut ProcessSerialNumber) -> i32;
+}
+
+/// Space mask for which the result is non-empty only for windows on a Space that is not showing.
+const SPACES_NOT_SHOWING: i32 = 6;
+const USER_GENERATED: u32 = 0x200;
+
 pub struct Window {
     pub id: u32,
     pub pid: i32,
     pub title: String,
     pub minimized: bool,
+    pub other_space: bool,
     /// Points; zero when unknown.
     pub size: (f64, f64),
-    element: CFRetained<AXUIElement>,
+    /// None for a window AX does not report (another Space).
+    element: Option<CFRetained<AXUIElement>>,
     app: CFRetained<AXUIElement>,
 }
 
@@ -35,7 +70,7 @@ struct SendWindows(Vec<Window>);
 unsafe impl Send for SendWindows {}
 
 pub fn list() -> Vec<Window> {
-    let (on_screen, sizes) = on_screen_windows();
+    let on_screen = cg_windows(CGWindowListOption::OptionOnScreenOnly);
     let apps: Vec<(i32, String)> = NSWorkspace::sharedWorkspace()
         .runningApplications()
         .to_vec()
@@ -50,6 +85,8 @@ pub fn list() -> Vec<Window> {
             (pid, name)
         })
         .collect();
+
+    let pids: HashSet<i32> = apps.iter().map(|(pid, _)| *pid).collect();
 
     let mut entries = Vec::new();
     thread::scope(|scope| {
@@ -66,7 +103,47 @@ pub fn list() -> Vec<Window> {
         }
     });
 
-    order(&on_screen, entries)
+    // A second snapshot: OptionAll is not in front-to-back order.
+    let all = cg_windows(CGWindowListOption::OptionAll);
+    let showing: HashSet<u32> = on_screen.iter().map(|window| window.id).collect();
+    // SAFETY: returns this process's window server connection.
+    let connection = unsafe { SLSMainConnectionID() };
+    let mut sequence: Vec<(u32, i32)> = on_screen.iter().map(|w| (w.id, w.pid)).collect();
+    for candidate in &all {
+        let app_pid = candidate.pid;
+        if !pids.contains(&app_pid) || showing.contains(&candidate.id) || candidate.title.is_empty()
+        {
+            continue;
+        }
+        let known = entries.iter().position(|entry| entry.0 == candidate.id);
+        if known.is_some_and(|position| entries[position].2)
+            || !hidden_space(connection, candidate.id)
+        {
+            continue;
+        }
+        sequence.push((candidate.id, app_pid));
+        match known {
+            Some(position) => entries[position].3.other_space = true,
+            None => {
+                // SAFETY: pid belongs to a running application.
+                let app = unsafe { AXUIElement::new_application(app_pid) };
+                let window = Window {
+                    id: candidate.id,
+                    pid: app_pid,
+                    title: candidate.title.clone(),
+                    minimized: false,
+                    other_space: true,
+                    size: (0.0, 0.0),
+                    element: None,
+                    app,
+                };
+                entries.push((candidate.id, app_pid, false, window));
+            }
+        }
+    }
+
+    let sizes: HashMap<u32, (f64, f64)> = all.iter().map(|w| (w.id, w.size)).collect();
+    order(&sequence, entries)
         .into_iter()
         .map(|(id, _, _, mut window)| {
             if !window.minimized {
@@ -77,35 +154,82 @@ pub fn list() -> Vec<Window> {
         .collect()
 }
 
-pub fn focus(window: &Window) -> Result<(), (&'static str, AXError)> {
+fn hidden_space(connection: i32, id: u32) -> bool {
+    let ids = CFArray::from_retained_objects(&[CFNumber::new_i64(id.into())]);
+    // SAFETY: connection is ours and ids is a CFArray of window numbers.
+    let spaces =
+        unsafe { SLSCopySpacesForWindows(connection, SPACES_NOT_SHOWING, ids.as_opaque()) };
+    // SAFETY: Copy rule; a non-null result is a +1 retained array.
+    NonNull::new(spaces).is_some_and(|spaces| !unsafe { CFRetained::from_raw(spaces) }.is_empty())
+}
+
+/// Brings a window on another Space forward; macOS switches to its Space.
+fn focus_other_space(window: &Window) -> Result<(), (&'static str, i32)> {
+    // Must precede the SkyLight calls: only app activation moves the screen to the Space.
+    let activated = NSRunningApplication::runningApplicationWithProcessIdentifier(window.pid)
+        .is_some_and(|app| app.activateWithOptions(NSApplicationActivationOptions::empty()));
+    if !activated {
+        return Err(("activate", 0));
+    }
+    let mut psn = ProcessSerialNumber::default();
+    // SAFETY: psn is a valid out pointer.
+    let error = unsafe { GetProcessForPID(window.pid, &mut psn) };
+    if error != 0 {
+        return Err(("GetProcessForPID", error));
+    }
+    // SAFETY: psn was filled by GetProcessForPID.
+    let error = unsafe { _SLPSSetFrontProcessWithOptions(&psn, window.id, USER_GENERATED) };
+    if error != 0 {
+        return Err(("SetFrontProcess", error));
+    }
+    // Make that window key: a press and release event record addressed to it.
+    // Record layout as in yabai (MIT), window_manager_make_key_window.
+    for kind in [1u8, 2] {
+        let mut record = [0u8; 0xf8];
+        record[0x04] = 0xf8;
+        record[0x08] = kind;
+        record[0x3a] = 0x10;
+        for offset in [0x14, 0x1c, 0x24, 0x2c] {
+            record[offset..offset + 4].copy_from_slice(&[0x80, 0x84, 0x2e, 0xc1]);
+        }
+        record[0x3c..0x40].copy_from_slice(&window.id.to_ne_bytes());
+        // SAFETY: record is the 0xf8 byte buffer the call reads; psn is valid.
+        let error = unsafe { SLPSPostEventRecordTo(&psn, record.as_ptr()) };
+        if error != 0 {
+            return Err(("PostEventRecord", error));
+        }
+    }
+    Ok(())
+}
+
+pub fn focus(window: &Window) -> Result<(), (&'static str, i32)> {
+    if window.other_space {
+        return focus_other_space(window);
+    }
+    // Only other-Space windows lack an element.
+    let Some(element) = &window.element else {
+        return Ok(());
+    };
     let mut first_error = None;
-    let mut record_error = |step, error| {
+    let mut record_error = |step, error: AXError| {
         if error != AXError::Success && first_error.is_none() {
-            first_error = Some((step, error));
+            first_error = Some((step, error.0));
         }
     };
 
     if window.minimized {
         let attribute = CFString::from_static_str("AXMinimized");
         // SAFETY: AXMinimized takes a CFBoolean on a window element.
-        let error = unsafe {
-            window
-                .element
-                .set_attribute_value(&attribute, CFBoolean::new(false))
-        };
+        let error = unsafe { element.set_attribute_value(&attribute, CFBoolean::new(false)) };
         record_error("AXMinimized", error);
     }
     let raise = CFString::from_static_str("AXRaise");
     // SAFETY: AXRaise is an action on a window element.
-    let error = unsafe { window.element.perform_action(&raise) };
+    let error = unsafe { element.perform_action(&raise) };
     record_error("AXRaise", error);
     let main_attribute = CFString::from_static_str("AXMain");
     // SAFETY: AXMain takes a CFBoolean on a window element.
-    let error = unsafe {
-        window
-            .element
-            .set_attribute_value(&main_attribute, CFBoolean::new(true))
-    };
+    let error = unsafe { element.set_attribute_value(&main_attribute, CFBoolean::new(true)) };
     record_error("AXMain", error);
     let frontmost = CFString::from_static_str("AXFrontmost");
     // SAFETY: AXFrontmost takes a CFBoolean on an application element.
@@ -164,8 +288,9 @@ fn query_app(pid: i32, app_name: &str) -> Vec<Window> {
             pid,
             title,
             minimized,
+            other_space: false,
             size,
-            element: element.clone(),
+            element: Some(element.clone()),
             app: app.clone(),
         });
     }
@@ -218,20 +343,25 @@ fn window_id(element: &AXUIElement) -> Option<u32> {
     (error == AXError::Success && id != 0).then_some(id)
 }
 
-type OnScreen = (Vec<(u32, i32)>, HashMap<u32, (f64, f64)>);
+struct CgWindow {
+    id: u32,
+    pid: i32,
+    /// Empty without Screen Recording.
+    title: String,
+    size: (f64, f64),
+}
 
-fn on_screen_windows() -> OnScreen {
-    let Some(info) = CGWindowListCopyWindowInfo(
-        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
-        0,
-    ) else {
+/// Layer 0 windows in the order CoreGraphics returns them.
+fn cg_windows(option: CGWindowListOption) -> Vec<CgWindow> {
+    let Some(info) =
+        CGWindowListCopyWindowInfo(option | CGWindowListOption::ExcludeDesktopElements, 0)
+    else {
         return Default::default();
     };
     // SAFETY: CFArray elements are CFType values; each element is downcast checked below.
     let windows = unsafe { CFRetained::cast_unchecked::<CFArray<CFType>>(info) };
 
-    let mut ids = Vec::new();
-    let mut sizes = HashMap::new();
+    let mut found = Vec::new();
     // SAFETY: CoreGraphics window key statics are immutable CFStrings.
     let bounds_key = unsafe { kCGWindowBounds };
     // SAFETY: CoreGraphics window key statics are immutable CFStrings.
@@ -240,6 +370,8 @@ fn on_screen_windows() -> OnScreen {
     let number_key = unsafe { kCGWindowNumber };
     // SAFETY: CoreGraphics window key statics are immutable CFStrings.
     let pid_key = unsafe { kCGWindowOwnerPID };
+    // SAFETY: CoreGraphics window key statics are immutable CFStrings.
+    let name_key = unsafe { kCGWindowName };
     for value in windows.iter() {
         let Ok(dict) = value.downcast::<CFDictionary>() else {
             continue;
@@ -263,7 +395,12 @@ fn on_screen_windows() -> OnScreen {
         let Some(pid) = get_number(pid_key) else {
             continue;
         };
-        ids.push((id as u32, pid as i32));
+        let title = dict
+            .get(name_key)
+            .and_then(|value| value.downcast::<CFString>().ok())
+            .map(|title| title.to_string())
+            .unwrap_or_default();
+        let mut size = (0.0, 0.0);
         if let Some(bounds) = dict
             .get(bounds_key)
             .and_then(|value| value.downcast::<CFDictionary>().ok())
@@ -271,11 +408,17 @@ fn on_screen_windows() -> OnScreen {
             let mut rect = CGRect::default();
             // SAFETY: bounds is a CFDictionary and rect is a valid out pointer.
             if unsafe { CGRectMakeWithDictionaryRepresentation(Some(&bounds), &mut rect) } {
-                sizes.insert(id as u32, (rect.size.width, rect.size.height));
+                size = (rect.size.width, rect.size.height);
             }
         }
+        found.push(CgWindow {
+            id: id as u32,
+            pid: pid as i32,
+            title,
+            size,
+        });
     }
-    (ids, sizes)
+    found
 }
 
 fn order<T>(
@@ -299,6 +442,26 @@ fn order<T>(
         }
     }
     ordered
+}
+
+const RECENT_CAP: usize = 64;
+
+/// Moves `id` to the front of the recent list.
+// ponytail: switches made outside rustab are not seen; an activation observer would be needed.
+pub fn remember(recent: &mut Vec<u32>, id: u32) {
+    recent.retain(|&other| other != id);
+    recent.insert(0, id);
+    recent.truncate(RECENT_CAP);
+}
+
+/// Stable sort, most recent first, unknown IDs last.
+pub fn sort_recent<T>(windows: &mut [T], recent: &[u32], id: impl Fn(&T) -> u32) {
+    windows.sort_by_key(|window| {
+        recent
+            .iter()
+            .position(|&other| other == id(window))
+            .unwrap_or(usize::MAX)
+    });
 }
 
 pub fn initial_selection(len: usize, forward: bool, first_is_frontmost: bool) -> Option<usize> {
@@ -355,6 +518,33 @@ mod tests {
         let ordered = order(&[(10, 2)], entries);
         let ids: Vec<u32> = ordered.iter().map(|(id, _, _, _)| *id).collect();
         assert_eq!(ids, vec![11]);
+    }
+
+    #[test]
+    fn other_space_after_current_before_minimized_once() {
+        let entries = vec![
+            (40, 1, true, "min"),
+            (20, 2, false, "other"),
+            (10, 1, false, "current"),
+        ];
+        // The sequence is on-screen ids, then other-Space ids; a repeat must not list twice.
+        let ordered = order(&[(10, 1), (20, 2), (20, 2)], entries);
+        let ids: Vec<u32> = ordered.iter().map(|(id, _, _, _)| *id).collect();
+        assert_eq!(ids, vec![10, 20, 40]);
+    }
+
+    #[test]
+    fn recent_order_toggles_and_keeps_unknown_last() {
+        let mut recent = Vec::new();
+        let mut list = [9, 2, 1];
+        remember(&mut recent, 1);
+        remember(&mut recent, 2);
+        sort_recent(&mut list, &recent, |&id| id);
+        assert_eq!(list, [2, 1, 9]);
+        remember(&mut recent, 1);
+        assert_eq!(recent, [1, 2]);
+        sort_recent(&mut list, &recent, |&id| id);
+        assert_eq!(list, [1, 2, 9]);
     }
 
     #[test]

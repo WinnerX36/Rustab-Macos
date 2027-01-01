@@ -93,7 +93,6 @@ pub(crate) fn start() {
 fn unavailable(message: &str) {
     crate::log(message);
     TAP.store(ptr::null_mut(), Ordering::SeqCst);
-    DispatchQueue::main().exec_async(crate::hotkey_unavailable);
 }
 
 pub(crate) fn tap_running() -> bool {
@@ -114,6 +113,13 @@ fn decide(
     autorepeat: bool,
 ) -> Outcome {
     let outcome = |swallow, command| Outcome { swallow, command };
+    // Active without Command means the release was missed (e.g. behind the lock screen).
+    let missed =
+        kind == EventKind::KeyDown && keycode != KEY_ESCAPE && state.active && !modifiers.command;
+    if missed {
+        state.active = false;
+    }
+    let cancel = missed.then_some(Command::Cancel);
     match kind {
         EventKind::KeyDown if keycode == KEY_TAB => {
             let chord = modifiers.command && !modifiers.option && !modifiers.control;
@@ -123,7 +129,7 @@ fn decide(
                 Command::Next
             };
             if autorepeat && state.swallow_tab {
-                return outcome(true, (state.active && chord).then_some(command));
+                return outcome(true, (state.active && chord).then_some(command).or(cancel));
             }
             // A Tab already held before Command belongs to the app, which still needs its keyUp.
             if chord && !autorepeat {
@@ -134,7 +140,7 @@ fn decide(
             if !autorepeat {
                 state.swallow_tab = false;
             }
-            outcome(false, None)
+            outcome(false, cancel)
         }
         EventKind::KeyDown if keycode == KEY_ESCAPE => {
             if autorepeat && state.swallow_escape {
@@ -150,7 +156,8 @@ fn decide(
             }
             outcome(false, None)
         }
-        EventKind::KeyDown => outcome(false, None),
+        // Still active means Command is held: Cmd+Q/W/H must not reach the front app.
+        EventKind::KeyDown => outcome(state.active, cancel),
         EventKind::KeyUp if keycode == KEY_TAB && state.swallow_tab => {
             state.swallow_tab = false;
             outcome(true, None)
@@ -278,7 +285,7 @@ mod tests {
             bool,
             Option<Command>,
             HotkeyState,
-        ); 12] = [
+        ); 15] = [
             (
                 "chord opens forward",
                 EventKind::KeyDown,
@@ -452,6 +459,43 @@ mod tests {
                     active: true,
                     ..HotkeyState::default()
                 },
+            ),
+            (
+                "command+q while active swallowed",
+                EventKind::KeyDown,
+                12,
+                command_only,
+                false,
+                active,
+                true,
+                None,
+                active,
+            ),
+            (
+                "letter without command cancels and passes",
+                EventKind::KeyDown,
+                0,
+                none,
+                false,
+                active,
+                false,
+                Some(Command::Cancel),
+                HotkeyState {
+                    active: false,
+                    swallow_tab: true,
+                    swallow_escape: false,
+                },
+            ),
+            (
+                "fresh tab without command cancels and passes",
+                EventKind::KeyDown,
+                KEY_TAB,
+                none,
+                false,
+                active,
+                false,
+                Some(Command::Cancel),
+                HotkeyState::default(),
             ),
         ];
         for (name, kind, keycode, modifiers, autorepeat, before, swallow, command, after) in cases {

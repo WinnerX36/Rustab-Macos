@@ -6,6 +6,8 @@
 	<string>local.rustab</string>
 	<key>CFBundleExecutable</key>
 	<string>rustab</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleName</key>
 	<string>rustab</string>
 	<key>CFBundlePackageType</key>

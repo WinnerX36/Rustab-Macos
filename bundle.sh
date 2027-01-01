@@ -6,9 +6,10 @@ cargo build --release
 
 APP="rustab.app"
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/release/rustab "$APP/Contents/MacOS/rustab"
 cp Info.plist "$APP/Contents/Info.plist"
+cp assets/AppIcon.icns "$APP/Contents/Resources/"
 
 if security find-identity -p codesigning 2>/dev/null | grep -q "rustab-dev"; then
     codesign --force --sign "rustab-dev" "$APP"
