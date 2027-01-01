@@ -1,24 +1,19 @@
-# rustab handoff (2027-01-01)
+# rustab handoff (2027-01-01, version 0.2.0)
 
 ## Done
-- Command+Tab / Command+Shift+Tab opens the switcher. Release Command to switch, Esc to cancel.
-- Two styles, chosen in the menu: Thumbnails (grid with window images) and Titles (dark list).
-- Windows of all Spaces are listed, full-screen ones included; selecting one moves to its Space.
-- Menu bar item: status line, style, start at login (off until clicked), Report Bug, Quit.
-  Opening `rustab.app` again while it runs shows the same menu.
-- App icon and menu bar icon made from the user's R picture.
-- Command+Q/W/H and other keys no longer reach the front app while the switcher is open.
+- Settings like AltTab's, in six tabs: general, appearance, windows, shortcuts, keys while open, display.
+- Animated preview of each option at the top of the Settings window (`src/demo.rs`).
+- Opt-in trackpad swipe (`src/gesture.rs`), off by default.
+- SPEC.md describes the behaviour.
 
 ## Verified
-- The user switched to a full-screen Brave window on another Space with Command+Tab and could type at once. No focus error in the log.
-- The menu bar icon and its menu were seen on screen. clippy has no warnings, 16 unit tests pass.
-- Switcher opens in 23-30 ms with 3-4 windows. About 48 MB RSS after use.
+- The user tried every set and the animated previews in the running app. 80 tests pass.
+- 18 recorded swipes, replayed as straight lines, each open the switcher, move one window and switch on lift.
+- Importing a file restores all 42 settings in a test of the storage code.
 
 ## Not tested
-- Titles style in the running app, login toggle, Report Bug, Quit, menu by opening the app again, Esc, reverse order,
-  Command+Q while open, minimized windows, hidden apps, a hung app, several displays, VoiceOver.
-- One app with windows on two Spaces: the exact window may not be chosen.
-- An unresponsive app can delay the switcher by 150 ms or more (the AX timeout).
+- The swipe with real fingers in the final version, several displays, Intel, macOS 14 to 26, VoiceOver.
+- Start at login from the installed app, and hiding the menu bar icon and reopening.
 
 ## Learned
 - Other Space: call NSRunningApplication activate before `_SLPSSetFrontProcessWithOptions`. The other way round the app
@@ -27,11 +22,11 @@
 - Do not set `maskImage` on the panel's NSVisualEffectView: as the content view it made AppKit throw and abort the app.
 
 ## Open
-- Next: a Settings window with AltTab's options, in five sets: appearance; window filters and order; shortcuts, mouse and
-  trackpad; display, delays, preview and search; general. Left out: Pro license, auto update, crash reports.
-- AltTab also uses Command+Tab and has a login LaunchAgent. Run only one of the two.
+- Memory is about 66 MB after launch and 114 MB with the Settings window open. Settings is not freed when closed.
+- Code cleanup after a review of everything since 0.1.0.
+- Left out: Pro license, auto update, crash reports, notarization. Native tabs get no separate entries.
 
 ## Commands
 - `cargo clippy --all-targets -- -D warnings && cargo test`
-- `./bundle.sh && open rustab.app` (quit the running copy first)
+- `./bundle.sh && open rustab.app` (quit the running copy first); `./bundle.sh dmg` makes the installer
 - Log: `~/Library/Logs/rustab/rustab.log`

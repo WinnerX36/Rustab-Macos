@@ -37,7 +37,10 @@ Requires Apple silicon and macOS 14 or later. Only tested on macOS 27.3.
 | ปล่อย `⌘` | สลับไปหน้าต่างที่เลือก |
 | `Esc` | ยกเลิก |
 
-คลิกไอคอน **R** บน menu bar เพื่อเลือกแบบ Thumbnails, App Icons หรือ Titles และเปิดหน้าตั้งค่า
+ตั้งค่าได้จากไอคอนบน menu bar: หน้าตา, การกรองหน้าต่าง, ปุ่มลัด, เมาส์, การแสดง และการปัดแทร็กแพด หน้าตั้งค่ามีภาพเคลื่อนไหวแสดงผลของแต่ละตัวเลือก
+ถ้าซ่อนไอคอนไว้ เปิดแอป rustab ซ้ำเพื่อเรียกเมนู
+
+Everything is set from the menu bar icon: appearance, window filters, shortcuts, mouse, display and trackpad swipes. Settings shows an animated preview of each option.
 
 ภาพหน้าต่างอยู่ในหน่วยความจำเท่านั้น แอปไม่บันทึกภาพหรือชื่อหน้าต่าง และไม่ส่งข้อมูลออกจากเครื่อง
 
