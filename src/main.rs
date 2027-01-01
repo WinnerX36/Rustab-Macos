@@ -62,8 +62,8 @@ struct Switcher {
     moved: bool,
     hover: bool,
     click: bool,
-    /// (window ID, pid) under the last mouse-down.
-    pressed: Option<(u32, i32)>,
+    /// (window ID, pid) under the last mouse-down, and the button if it was on one.
+    pressed: Option<((u32, i32), Option<panel::Button>)>,
     /// Watch for clicks outside the panel.
     monitors: Vec<Retained<AnyObject>>,
 }
@@ -598,10 +598,14 @@ pub(crate) fn dispatch(command: HotkeyCommand) {
         HotkeyCommand::Cancel => {
             close();
         }
-        HotkeyCommand::Close => act(windows::Action::Close),
-        HotkeyCommand::Minimize => act(windows::Action::Minimize),
-        HotkeyCommand::FullScreen => act(windows::Action::FullScreen),
-        HotkeyCommand::Quit => quit(),
+        HotkeyCommand::Close => act_on_selected(windows::Action::Close),
+        HotkeyCommand::Minimize => act_on_selected(windows::Action::Minimize),
+        HotkeyCommand::FullScreen => act_on_selected(windows::Action::FullScreen),
+        HotkeyCommand::Quit => {
+            if let Some(entry) = selected_entry() {
+                quit(entry);
+            }
+        }
         HotkeyCommand::Hide => toggle_hidden(),
         HotkeyCommand::Recorded(shortcut) => settings::recorded(shortcut),
         HotkeyCommand::RecordCancel => settings::stop_recording(),
@@ -687,6 +691,9 @@ fn watch_outside_clicks() -> Vec<Retained<AnyObject>> {
 pub(crate) fn mouse_moved(point: NSPoint) {
     with_switcher(|switcher| {
         switcher.moved |= NSEvent::mouseLocation() != switcher.opened_at;
+        if switcher.moved {
+            panel::hover(Some(point));
+        }
         if switcher.hover
             && switcher.moved
             && let Some(at) = panel::tile_at(point)
@@ -705,9 +712,12 @@ fn entry_at(switcher: &Switcher, point: NSPoint) -> Option<(usize, (u32, i32))> 
     Some((at, (window.id, window.pid)))
 }
 
-pub(crate) fn mouse_down(point: NSPoint) {
+pub(crate) fn mouse_down(point: NSPoint, clicks: isize) {
     with_switcher(|switcher| {
-        switcher.pressed = entry_at(switcher, point).map(|(_, entry)| entry);
+        // A double-click's second press is ignored: the list may have shifted under it.
+        switcher.pressed = entry_at(switcher, point)
+            .filter(|_| clicks <= 1)
+            .map(|(_, entry)| (entry, panel::button_at(point)));
     });
 }
 
@@ -715,11 +725,28 @@ pub(crate) fn mouse_up(point: NSPoint) {
     let clicked = with_switcher(|switcher| {
         let pressed = switcher.pressed.take();
         let (at, entry) = entry_at(switcher, point)?;
-        (switcher.click && pressed == Some(entry)).then(|| switcher.selected = Some(at))
+        let button = panel::button_at(point);
+        if pressed != Some((entry, button)) {
+            return None;
+        }
+        if button.is_none() {
+            if !switcher.click {
+                return None;
+            }
+            switcher.selected = Some(at);
+        }
+        Some((entry, button))
     });
-    if clicked.flatten().is_some() {
-        autoreleasepool(|_| commit());
-    }
+    let Some((entry, button)) = clicked.flatten() else {
+        return;
+    };
+    autoreleasepool(|_| match button {
+        None => commit(),
+        Some(panel::Button::Quit) => quit(entry),
+        Some(panel::Button::Close) => act(entry, windows::Action::Close),
+        Some(panel::Button::Minimize) => act(entry, windows::Action::Minimize),
+        Some(panel::Button::FullScreen) => act(entry, windows::Action::FullScreen),
+    });
 }
 
 /// An action that cannot be done.
@@ -735,9 +762,17 @@ fn selected_entry() -> Option<(u32, i32)> {
     })?
 }
 
-fn act(action: windows::Action) {
+fn act_on_selected(action: windows::Action) {
+    if let Some(entry) = selected_entry() {
+        act(entry, action);
+    }
+}
+
+/// Runs `action` on the entry with this (window ID, pid).
+fn act(entry: (u32, i32), action: windows::Action) {
     with_switcher(|switcher| {
-        let Some(window) = switcher.selected.and_then(|at| switcher.windows.get(at)) else {
+        let mut windows = switcher.windows.iter();
+        let Some(window) = windows.find(|window| (window.id, window.pid) == entry) else {
             return;
         };
         let (id, session) = (window.id, switcher.session);
@@ -793,9 +828,8 @@ fn remove(gone: impl Fn(&windows::Info) -> bool) {
     }
 }
 
-/// The selected entry's app, unless it is rustab itself.
-fn selected_app() -> Option<Retained<NSRunningApplication>> {
-    let (_, pid) = selected_entry()?;
+/// The app with this pid, unless it is rustab itself.
+fn other_app(pid: i32) -> Option<Retained<NSRunningApplication>> {
     if pid as u32 == std::process::id() {
         return None;
     }
@@ -803,11 +837,8 @@ fn selected_app() -> Option<Retained<NSRunningApplication>> {
 }
 
 /// The entries leave when the app reports that it has terminated.
-fn quit() {
-    if selected_entry().is_none() {
-        return;
-    }
-    let quit = selected_app().is_some_and(|app| {
+fn quit((_, pid): (u32, i32)) {
+    let quit = other_app(pid).is_some_and(|app| {
         let finder = app
             .bundleIdentifier()
             .is_some_and(|id| id.to_string() == "com.apple.finder");
@@ -819,10 +850,10 @@ fn quit() {
 }
 
 fn toggle_hidden() {
-    if selected_entry().is_none() {
+    let Some((_, pid)) = selected_entry() else {
         return;
-    }
-    let Some(app) = selected_app() else {
+    };
+    let Some(app) = other_app(pid) else {
         return unavailable();
     };
     let hidden = app.isHidden();
