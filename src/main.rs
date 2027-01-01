@@ -1,7 +1,6 @@
 mod capture;
-mod gesture;
-#[allow(dead_code)]
 mod demo;
+mod gesture;
 mod hotkey;
 mod keys;
 mod listing;
@@ -31,7 +30,7 @@ use objc2_app_kit::{
     NSEventMask, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSOpenSavePanelDelegate,
     NSPopUpButton, NSRunningApplication, NSScreen, NSStatusBar, NSStatusItem, NSTabView,
     NSTabViewDelegate, NSTabViewItem, NSTextDelegate, NSTextView, NSTextViewDelegate,
-    NSVariableStatusItemLength, NSWindowDelegate, NSWorkspace,
+    NSVariableStatusItemLength, NSView, NSWindow, NSWindowDelegate, NSWorkspace,
     NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceApplicationKey,
     NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
     NSWorkspaceScreensDidSleepNotification, NSWorkspaceSessionDidResignActiveNotification,
@@ -128,8 +127,12 @@ define_class!(
         }
 
         #[unsafe(method(toggleLogin:))]
-        fn toggle_login(&self, _sender: Option<&AnyObject>) {
+        fn toggle_login(&self, sender: Option<&AnyObject>) {
             toggle_login();
+            // The status menu also sends this; its item is no view.
+            if let Some(view) = sender.and_then(|sender| sender.downcast_ref::<NSView>()) {
+                settings::preview(view);
+            }
             // Also the Settings checkbox, which must show what macOS did.
             settings::login_changed();
         }
@@ -185,6 +188,11 @@ define_class!(
         #[unsafe(method(setToggle:))]
         fn set_toggle(&self, sender: &NSButton) {
             settings::set_toggle(sender);
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            autoreleasepool(|_| settings::hover(event));
         }
 
         #[unsafe(method(frontChanged:))]
@@ -246,8 +254,13 @@ define_class!(
     // SAFETY: the method matches the optional NSTextDelegate signature.
     unsafe impl NSTextDelegate for MenuTarget {
         #[unsafe(method(textDidChange:))]
-        fn text_did_change(&self, _notification: &NSNotification) {
+        fn text_did_change(&self, notification: &NSNotification) {
             settings::save_lists();
+            let view = notification.object().and_then(|object| object.downcast().ok());
+            if let Some(view) = view {
+                let view: Retained<NSView> = view;
+                settings::preview(&view);
+            }
         }
     }
 
@@ -259,6 +272,22 @@ define_class!(
             settings::login_changed();
         }
 
+        #[unsafe(method(windowDidUpdate:))]
+        fn window_did_update(&self, notification: &NSNotification) {
+            autoreleasepool(|_| {
+                if let Some(window) = window_of(notification) {
+                    settings::focus_changed(&window);
+                }
+            });
+        }
+
+        #[unsafe(method(windowDidChangeOcclusionState:))]
+        fn window_did_change_occlusion(&self, notification: &NSNotification) {
+            if let Some(window) = window_of(notification) {
+                settings::occlusion_changed(&window);
+            }
+        }
+
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
             settings::stop_recording();
@@ -267,14 +296,18 @@ define_class!(
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
             settings::stop_recording();
+            settings::closed();
         }
     }
 
     // SAFETY: the method matches the optional NSTabViewDelegate signature.
     unsafe impl NSTabViewDelegate for MenuTarget {
         #[unsafe(method(tabView:didSelectTabViewItem:))]
-        fn did_select_tab(&self, _tabs: &NSTabView, _item: Option<&NSTabViewItem>) {
+        fn did_select_tab(&self, _tabs: &NSTabView, item: Option<&NSTabViewItem>) {
             settings::stop_recording();
+            if let Some(item) = item {
+                settings::preview_tab(item);
+            }
         }
     }
 
@@ -452,6 +485,10 @@ fn menu_bar(mtm: MainThreadMarker) -> (Retained<NSStatusItem>, Retained<MenuTarg
     STATUS.with(|slot| _ = slot.set((item.clone(), target.clone())));
     apply_icon();
     (item, target)
+}
+
+fn window_of(notification: &NSNotification) -> Option<Retained<NSWindow>> {
+    notification.object()?.downcast().ok()
 }
 
 pub(crate) fn target() -> Option<Retained<MenuTarget>> {

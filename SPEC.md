@@ -158,6 +158,11 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
   - Titles: vertical list, one row per window (app icon, title, minimized badge). Width follows the longest
     title within 320-640 pt (scaled by size); longer lists show fixed pages of rows. No window images are captured.
 - Settings window: one non-resizable panel, created on first use and reused, closed with its button or Esc.
+  440x740 pt. Above the tabs, shared by all of them, is one animated preview (`src/demo.rs`) with a one-line
+  explanation. It follows the option under the pointer, the one just changed or the one with keyboard focus, shows
+  the current value and marks that row; leaving a row keeps it, and opening the window or a tab shows the tab's
+  first option. Options without a picture show only the explanation. Nothing animates while the window is closed or
+  fully covered; there are no timers. Reduce Motion shows a still picture.
   Tabs "ทั่วไป" (start at login showing the real SMAppService state, menu bar icon, language, background
   capture, export, import, reset), "หน้าตา" (appearance, status icons, badges, tile buttons), "หน้าต่าง" (which windows), "ปุ่ม" (shortcuts, key groups, mouse, disabled apps), "ปุ่มคำสั่ง" (one button per rebindable action: press it, then a
   key; Esc ends, Backspace clears) and "การแสดง" (screen, delay, pointer, fade, preview, trackpad swipe and haptics); it shows the stored values each time it opens and
@@ -196,6 +201,7 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
   Thumbnails style (and in the background when set). Images stay in memory, are dropped on close unless background
   capture is on, and are never written to disk. Without Screen Recording, tiles show app icons.
 - `src/settings.rs`: the stored options and the Settings window.
+- `src/demo.rs`: the scenes, explanations and Core Animation drawing of the Settings preview.
 - `src/main.rs`: NSApplication accessory policy, Accessibility prompt, command dispatch, menu bar
   (template image assets/menubar.png, status line, styles, Settings, login item through SMAppService, Report Bug,
   Quit). A login item awaiting approval opens System Settings' Login Items on click.

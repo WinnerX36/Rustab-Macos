@@ -6,24 +6,26 @@ use std::io::Read;
 use dispatch2::DispatchQueue;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
-use objc2::{MainThreadMarker, MainThreadOnly, sel};
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityAnnouncementKey,
     NSAccessibilityAnnouncementRequestedNotification, NSAccessibilityPostNotificationWithUserInfo,
-    NSAlert, NSAlertSecondButtonReturn, NSApplication, NSBackingStoreType, NSBorderType, NSButton,
-    NSColor, NSControlStateValueOff, NSControlStateValueOn, NSFont, NSModalResponseOK, NSOpenPanel,
-    NSOpenSavePanelDelegate, NSPanel, NSPopUpButton, NSSavePanel, NSScrollView, NSTabView,
-    NSTabViewItem, NSTextAlignment, NSTextField, NSTextView, NSView, NSWindowCollectionBehavior,
-    NSWindowStyleMask,
+    NSAlert, NSAlertSecondButtonReturn, NSApplication, NSBackingStoreType, NSBorderType, NSBox,
+    NSBoxType, NSButton, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSFont,
+    NSModalResponseOK, NSOpenPanel, NSOpenSavePanelDelegate, NSPanel, NSPopUpButton, NSSavePanel,
+    NSScrollView, NSTabView, NSTabViewItem, NSTextAlignment, NSTextField, NSTextView,
+    NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceItemIdentification, NSView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_core_foundation::CFBoolean;
 use objc2_foundation::{
-    NSArray, NSBundle, NSData, NSDictionary, NSLocale, NSNumber, NSPropertyListFormat,
+    NSArray, NSBundle, NSData, NSDictionary, NSLocale, NSNumber, NSPoint, NSPropertyListFormat,
     NSPropertyListReadOptions, NSPropertyListSerialization, NSRect, NSSize, NSString, NSURL,
     NSUserDefaults,
 };
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
+use crate::demo::Demo;
 use crate::hotkey::{Config, Release, Set};
 use crate::keys::{self, ACTIONS, Bindings, Shortcut};
 use crate::listing::{
@@ -214,6 +216,11 @@ const KEYS: [(&str, Kind); 42] = {
         (FLAGS[10].1, Bool),
     ]
 };
+
+#[cfg(test)]
+pub(crate) fn keys() -> Vec<&'static str> {
+    KEYS.iter().map(|(key, _)| *key).collect()
+}
 
 fn string(key: &str) -> Option<String> {
     NSUserDefaults::standardUserDefaults()
@@ -600,6 +607,180 @@ enum Recording {
     Key(usize),
 }
 
+/// The animated preview above the tabs and the row it follows. Its own cell, so that it stays
+/// reachable from delegate calls made while `CONTROLS` is in use.
+struct Preview {
+    demo: Demo,
+    tabs: Retained<NSTabView>,
+    /// The highlight behind the row.
+    mark: Retained<NSBox>,
+    key: String,
+    /// Addresses of the row's control and of the first responder last seen.
+    row: usize,
+    focus: usize,
+    occluded: bool,
+}
+
+thread_local! {
+    static PREVIEW: Cell<Option<Preview>> = const { Cell::new(None) };
+}
+
+fn with_preview(action: impl FnOnce(&mut Preview)) {
+    if let Some(mut preview) = PREVIEW.take() {
+        action(&mut preview);
+        PREVIEW.set(Some(preview));
+    }
+}
+
+fn address<T>(object: &T) -> usize {
+    std::ptr::from_ref(object) as usize
+}
+
+fn first_responder(window: &NSWindow) -> usize {
+    window.firstResponder().map_or(0, |view| address(&*view))
+}
+
+fn identify(view: &NSView, key: &str) {
+    view.setIdentifier(Some(&NSString::from_str(key)));
+}
+
+/// The stored value of `key`, or its default; empty or "false" for keys without one.
+fn value(key: &str) -> String {
+    let row = rows(Options::load(), &rules())
+        .into_iter()
+        .find(|row| row.key == key);
+    if let Some(row) = row {
+        return row.choices[row.current].0.to_string();
+    }
+    let default = TOGGLES
+        .iter()
+        .chain(&FLAGS)
+        .find(|(_, other, _)| *other == key)
+        .map_or(key == STATUS_KEY, |&(_, _, default)| default);
+    flag(key, default).to_string()
+}
+
+impl Preview {
+    /// Animates only in a window that can be seen.
+    fn play(&mut self) {
+        let shown = self.tabs.window().is_some_and(|window| window.isVisible());
+        if shown && !self.occluded && !self.key.is_empty() {
+            self.demo.show(&self.key, &value(&self.key));
+        }
+    }
+}
+
+/// Shows the option of `view`, a control of the selected tab, and marks its row.
+pub(crate) fn preview(view: &NSView) {
+    // A list's text view stands for the scroll view that sits in the tab.
+    let scroll = view.enclosingScrollView();
+    let view: &NSView = match &scroll {
+        Some(scroll) => scroll,
+        None => view,
+    };
+    let Some(key) = view.identifier() else {
+        return;
+    };
+    // SAFETY: the superview is only used here, while it holds `view`.
+    let Some(tab) = (unsafe { view.superview() }) else {
+        return;
+    };
+    with_preview(|preview| {
+        let frame = view.frame();
+        let width = tab.frame().size.width - 8.0;
+        let row = rect(4.0, frame.origin.y, width, frame.size.height);
+        preview.mark.setFrame(row);
+        tab.addSubview_positioned_relativeTo(&preview.mark, NSWindowOrderingMode::Below, None);
+        preview.key = key.to_string();
+        preview.row = address(view);
+        preview.focus = view.window().map_or(0, |window| first_responder(&window));
+        preview.play();
+    });
+}
+
+/// The same row again: its value may have changed, or the window is back.
+fn replay() {
+    with_preview(Preview::play);
+}
+
+/// The row of the selected tab under the pointer; leaving a row keeps it.
+pub(crate) fn hover(event: &NSEvent) {
+    let mtm = MainThreadMarker::new().expect("main thread");
+    let mut found = None;
+    with_preview(|preview| {
+        let Some(tab) = preview
+            .tabs
+            .selectedTabViewItem()
+            .and_then(|item| item.view(mtm))
+        else {
+            return;
+        };
+        let at = tab.convertPoint_fromView(event.locationInWindow(), None);
+        if at.x < 0.0 || at.x > tab.frame().size.width {
+            return;
+        }
+        found = tab.subviews().iter().find(|view| {
+            let frame = view.frame();
+            view.identifier().is_some()
+                && (frame.origin.y..frame.origin.y + frame.size.height).contains(&at.y)
+        });
+        found = found.take().filter(|view| address(&**view) != preview.row);
+    });
+    if let Some(view) = found {
+        preview(&view);
+    }
+}
+
+/// Keyboard focus shows its option too.
+pub(crate) fn focus_changed(window: &NSWindow) {
+    let responder = window.firstResponder();
+    let mut changed = false;
+    with_preview(|preview| {
+        let now = first_responder(window);
+        changed = preview.focus != now;
+        preview.focus = now;
+    });
+    if changed
+        && let Some(view) = responder.and_then(|responder| responder.downcast::<NSView>().ok())
+    {
+        preview(&view);
+    }
+}
+
+/// A tab shows its first option.
+pub(crate) fn preview_tab(item: &NSTabViewItem) {
+    let mtm = MainThreadMarker::new().expect("main thread");
+    if let Some(view) = item.initialFirstResponder(mtm) {
+        preview(&view);
+    }
+}
+
+/// Nothing animates while the window is closed or covered.
+pub(crate) fn occlusion_changed(window: &NSWindow) {
+    let visible = window
+        .occlusionState()
+        .contains(NSWindowOcclusionState::Visible);
+    with_preview(|preview| {
+        if preview
+            .tabs
+            .window()
+            .is_none_or(|own| address(&*own) != address(window))
+        {
+            return;
+        }
+        preview.occluded = !visible;
+        if visible {
+            preview.play();
+        } else {
+            preview.demo.stop();
+        }
+    });
+}
+
+pub(crate) fn closed() {
+    with_preview(|preview| preview.demo.stop());
+}
+
 fn store(key: &str, value: &str) {
     let value = NSString::from_str(value);
     // SAFETY: a string is a valid property list value.
@@ -615,10 +796,12 @@ pub(crate) fn set_style(style: Style) {
     if let Some(controls) = CONTROLS.take() {
         refresh(&controls);
         CONTROLS.set(Some(controls));
+        replay();
     }
 }
 
 pub(crate) fn set_choice(popup: &NSPopUpButton) {
+    preview(popup);
     let index = |value: isize| usize::try_from(value).ok();
     let tag = usize::try_from(popup.tag()).unwrap_or(0);
     if tag >= SET_TAG {
@@ -632,6 +815,7 @@ pub(crate) fn set_choice(popup: &NSPopUpButton) {
     let choice = index(popup.indexOfSelectedItem()).and_then(|choice| row.choices.get(choice));
     if let Some((value, _)) = choice {
         store(row.key, value);
+        replay();
         match row.key {
             MENU_ICON_KEY => crate::apply_icon(),
             LANGUAGE_KEY => apply(),
@@ -646,6 +830,7 @@ pub(crate) fn set_status_icons(checkbox: &NSButton) {
         checkbox.state() == NSControlStateValueOn,
         &NSString::from_str(STATUS_KEY),
     );
+    preview(checkbox);
 }
 
 pub(crate) fn set_flag(checkbox: &NSButton) {
@@ -659,6 +844,7 @@ pub(crate) fn set_flag(checkbox: &NSButton) {
             crate::capture::configure();
         }
     }
+    preview(checkbox);
 }
 
 pub(crate) fn set_one_per_app(checkbox: &NSButton) {
@@ -666,6 +852,7 @@ pub(crate) fn set_one_per_app(checkbox: &NSButton) {
         checkbox.state() == NSControlStateValueOn,
         &NSString::from_str(ONE_PER_APP_KEY),
     );
+    preview(checkbox);
 }
 
 fn with_controls(action: impl FnOnce(&Controls)) {
@@ -854,6 +1041,7 @@ pub(crate) fn set_toggle(checkbox: &NSButton) {
         );
         crate::hotkey::set_config(config());
     }
+    preview(checkbox);
 }
 
 /// Esc closes the window and Tab moves on, instead of completing or typing in the text view.
@@ -1053,6 +1241,8 @@ fn rebuild() {
         return;
     }
     let origin = old.window.frame().origin;
+    let mut key = String::new();
+    with_preview(|preview| key.clone_from(&preview.key));
     let tab = old
         .tabs
         .selectedTabViewItem()
@@ -1068,6 +1258,18 @@ fn rebuild() {
         controls.tabs.selectTabViewItemAtIndex(tab);
         controls.window.setFrameOrigin(origin);
     });
+    // The same option as before, where the tab still has it.
+    let mtm = MainThreadMarker::new().expect("main thread");
+    let mut tab = None;
+    with_controls(|controls| tab = controls.tabs.selectedTabViewItem());
+    let row = tab.and_then(|item| item.view(mtm)).and_then(|tab| {
+        let key = NSString::from_str(&key);
+        let same = |view: &Retained<NSView>| view.identifier().is_some_and(|other| other == key);
+        tab.subviews().iter().find(same)
+    });
+    if let Some(view) = row {
+        preview(&view);
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -1320,11 +1522,20 @@ pub(crate) fn open(target: &MenuTarget) {
     let mtm = MainThreadMarker::new().expect("main thread");
     let controls = CONTROLS.take().unwrap_or_else(|| create(target, mtm));
     refresh(&controls);
+    let opening = !controls.window.isVisible();
+    let tab = controls.tabs.selectedTabViewItem();
     // An accessory app is not active, so its window would open behind others.
     #[allow(deprecated)]
     NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     controls.window.makeKeyAndOrderFront(None);
     CONTROLS.set(Some(controls));
+    match tab {
+        Some(tab) if opening => {
+            with_preview(|preview| preview.occluded = false);
+            preview_tab(&tab);
+        }
+        _ => replay(),
+    }
 }
 
 /// A label and popup per row, downwards from `y`. Returns the last row's position.
@@ -1338,7 +1549,7 @@ fn add_popups(
     mtm: MainThreadMarker,
 ) -> f64 {
     for (tag, row) in (first_tag..).zip(rows) {
-        y -= 30.0;
+        y -= 27.0;
         let label = NSTextField::labelWithString(&NSString::from_str(row.label), mtm);
         label.setAlignment(NSTextAlignment::Right);
         label.setFrame(rect(10.0, y + 3.0, 130.0, 20.0));
@@ -1353,6 +1564,7 @@ fn add_popups(
             popup.addItemWithTitle(&NSString::from_str(shown));
         }
         popup.setTag(tag as isize);
+        identify(&popup, if row.key.is_empty() { "sets" } else { row.key });
         // SAFETY: the target implements setChoice: for a popup and lives as long as the app.
         unsafe {
             popup.setTarget(Some(target));
@@ -1367,6 +1579,7 @@ fn add_popups(
 }
 
 fn checkbox(
+    key: &str,
     title: &str,
     action: Sel,
     y: f64,
@@ -1384,11 +1597,13 @@ fn checkbox(
         )
     };
     button.setFrame(rect(148.0, y, 240.0, 22.0));
+    identify(&button, key);
     view.addSubview(&button);
     button
 }
 
 fn button(
+    key: &str,
     title: &str,
     action: Sel,
     frame: NSRect,
@@ -1406,6 +1621,7 @@ fn button(
         )
     };
     button.setFrame(frame);
+    identify(&button, key);
     view.addSubview(&button);
     button
 }
@@ -1429,7 +1645,13 @@ fn text_list(
     target: &MenuTarget,
     mtm: MainThreadMarker,
 ) -> Retained<NSTextView> {
+    let key = if tag == 0 {
+        EXCEPTIONS_KEY
+    } else {
+        DISABLED_KEY
+    };
     let heading = label(heading, base - 18.0, view, mtm);
+    identify(&heading, key);
     let scroll: Retained<NSScrollView> = NSTextView::scrollableTextView(mtm);
     let width = view.frame().size.width - 20.0;
     scroll.setFrame(rect(10.0, base - 22.0 - height, width, height));
@@ -1450,6 +1672,7 @@ fn text_list(
     text.setDelegate(Some(ProtocolObject::from_ref(target)));
     // SAFETY: the title element is a view in the same window.
     unsafe { text.setAccessibilityTitleUIElement(Some(&heading)) };
+    identify(&scroll, key);
     view.addSubview(&scroll);
     let lines = hint.lines().count() as f64;
     let below = 16.0 * (lines - 1.0);
@@ -1458,7 +1681,9 @@ fn text_list(
     hint.setFont(Some(&NSFont::systemFontOfSize(
         NSFont::smallSystemFontSize(),
     )));
+    identify(&hint, key);
     let add = button(
+        key,
         tr("เพิ่มแอป…", "Add app…"),
         sel!(addApps:),
         rect(6.0, base - 80.0 - height - below, 120.0, 30.0),
@@ -1483,7 +1708,7 @@ fn add_tab(tabs: &NSTabView, label: &str, mtm: MainThreadMarker) -> Retained<NSV
 
 fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
     const WIDTH: f64 = 440.0;
-    const HEIGHT: f64 = 582.0;
+    const HEIGHT: f64 = 740.0;
     // A panel, because it closes on Esc by itself.
     let window = NSPanel::initWithContentRect_styleMask_backing_defer(
         NSPanel::alloc(mtm),
@@ -1498,11 +1723,32 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
     window.setCollectionBehavior(NSWindowCollectionBehavior::MoveToActiveSpace);
     window.setTitle(&NSString::from_str(tr("ตั้งค่า rustab", "rustab Settings")));
     let content = window.contentView().expect("window content view");
-    let tabs = NSTabView::initWithFrame(
-        NSTabView::alloc(mtm),
-        rect(8.0, 8.0, WIDTH - 16.0, HEIGHT - 16.0),
-    );
+    let tabs = NSTabView::initWithFrame(NSTabView::alloc(mtm), rect(8.0, 4.0, WIDTH - 16.0, 528.0));
     content.addSubview(&tabs);
+    let demo = Demo::new(mtm);
+    demo.view.setFrameOrigin(NSPoint::new(20.0, HEIGHT - 168.0));
+    demo.label
+        .setFrameOrigin(NSPoint::new(20.0, HEIGHT - 206.0));
+    content.addSubview(&demo.view);
+    content.addSubview(&demo.label);
+    let mark = NSBox::initWithFrame(NSBox::alloc(mtm), rect(0.0, 0.0, 0.0, 0.0));
+    mark.setBoxType(NSBoxType::Custom);
+    mark.setBorderWidth(0.0);
+    mark.setCornerRadius(5.0);
+    mark.setFillColor(&NSColor::controlAccentColor().colorWithAlphaComponent(0.18));
+    // SAFETY: the owner implements mouseMoved: and lives as long as the app.
+    let tracking = unsafe {
+        NSTrackingArea::initWithRect_options_owner_userInfo(
+            NSTrackingArea::alloc(),
+            rect(0.0, 0.0, 0.0, 0.0),
+            NSTrackingAreaOptions::MouseMoved
+                | NSTrackingAreaOptions::ActiveAlways
+                | NSTrackingAreaOptions::InVisibleRect,
+            Some(target),
+            None,
+        )
+    };
+    tabs.addTrackingArea(&tracking);
     let first_tab = add_tab(&tabs, tr("ทั่วไป", "General"), mtm);
     let look = add_tab(&tabs, tr("หน้าตา", "Appearance"), mtm);
     let list = add_tab(&tabs, tr("หน้าต่าง", "Windows"), mtm);
@@ -1521,6 +1767,7 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         mtm,
     );
     let status_icons = checkbox(
+        STATUS_KEY,
         tr("แสดงไอคอนสถานะ", "Show status icons"),
         sel!(setStatusIcons:),
         y - 28.0,
@@ -1529,8 +1776,8 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         mtm,
     );
     let flag_box = |tag: usize, y: f64, view: &NSView| {
-        let ((th, en), ..) = FLAGS[tag];
-        let toggle = checkbox(tr(th, en), sel!(setFlag:), y, view, target, mtm);
+        let ((th, en), key, _) = FLAGS[tag];
+        let toggle = checkbox(key, tr(th, en), sel!(setFlag:), y, view, target, mtm);
         toggle.setTag(tag as isize);
         toggle
     };
@@ -1547,6 +1794,7 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         mtm,
     );
     let one_per_app = checkbox(
+        ONE_PER_APP_KEY,
         tr("แสดงแอปละหนึ่งหน้าต่าง", "One window per app"),
         sel!(setOnePerApp:),
         y - 28.0,
@@ -1589,8 +1837,9 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         target,
         mtm,
     );
-    y -= 30.0;
+    y -= 28.0;
     let add_set = button(
+        "sets",
         tr("เพิ่มชุด", "Add set"),
         sel!(addSet:),
         rect(144.0, y, 120.0, 30.0),
@@ -1599,6 +1848,7 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         mtm,
     );
     let remove_set = button(
+        "sets",
         tr("ลบชุด", "Remove set"),
         sel!(removeSet:),
         rect(270.0, y, 120.0, 30.0),
@@ -1606,12 +1856,13 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         target,
         mtm,
     );
-    y -= 32.0;
+    y -= 30.0;
     let name = NSTextField::labelWithString(&NSString::from_str(tr("ปุ่มลัด", "Shortcut")), mtm);
     name.setAlignment(NSTextAlignment::Right);
     name.setFrame(rect(10.0, y + 5.0, 130.0, 20.0));
     keys.addSubview(&name);
     let record = button(
+        "sets",
         "",
         sel!(recordShortcut:),
         rect(144.0, y, 248.0, 30.0),
@@ -1652,24 +1903,24 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         target,
         mtm,
     );
-    y -= 22.0;
+    y -= 19.0;
     let message = label("", y, &keys, mtm);
     message.setAlignment(NSTextAlignment::Center);
     message.setTextColor(Some(&NSColor::systemRedColor()));
     let toggles = (0..)
         .zip(TOGGLES)
-        .map(|(tag, ((th, en), ..))| {
-            y -= 22.0;
-            let toggle = checkbox(tr(th, en), sel!(setToggle:), y, &keys, target, mtm);
-            toggle.setFrame(rect(60.0, y, 340.0, 22.0));
+        .map(|(tag, ((th, en), key, _))| {
+            y -= 20.0;
+            let toggle = checkbox(key, tr(th, en), sel!(setToggle:), y, &keys, target, mtm);
+            toggle.setFrame(rect(60.0, y, 340.0, 20.0));
             toggle.setTag(tag);
             toggle
         })
         .collect();
     let disabled = text_list(
         &keys,
-        y - 4.0,
-        48.0,
+        y - 8.0,
+        40.0,
         tr("ปิดปุ่มลัดเมื่อใช้แอปเหล่านี้", "Turn shortcuts off in these apps"),
         tr(
             "บรรทัดละแอป: bundle.id หรือ bundle.id | fullscreen",
@@ -1691,7 +1942,15 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
             name.setFrame(rect(10.0, y + 5.0, 130.0, 20.0));
             in_session.addSubview(&name);
             let frame = rect(144.0, y, 248.0, 30.0);
-            let key = button("", sel!(recordKey:), frame, &in_session, target, mtm);
+            let key = button(
+                "sessionKeys",
+                "",
+                sel!(recordKey:),
+                frame,
+                &in_session,
+                target,
+                mtm,
+            );
             key.setTag(tag);
             // SAFETY: the title element is a view in the same window.
             unsafe { key.setAccessibilityTitleUIElement(Some(&name)) };
@@ -1753,6 +2012,7 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         &display,
         mtm,
     );
+    identify(&hint, GESTURE_KEY);
     hint.setFrameSize(NSSize::new(hint.frame().size.width, 34.0));
     hint.setAlignment(NSTextAlignment::Center);
     hint.setFont(Some(&NSFont::systemFontOfSize(
@@ -1761,6 +2021,7 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
     flags.push(flag_box(HAPTICS_FLAG, y - 68.0, &display));
 
     let login = checkbox(
+        "startAtLogin",
         tr("เปิดเองตอน login", "Start at login"),
         sel!(toggleLogin:),
         top - 30.0,
@@ -1785,21 +2046,28 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
     let background = flag_box(BACKGROUND_FLAG, y - 32.0, &first_tab);
     background.setFrame(rect(60.0, y - 32.0, 340.0, 22.0));
     flags.push(background);
-    for (at, title, action) in [
+    for (at, key, title, action) in [
         (
             0.0,
+            "export",
             tr("ส่งออกการตั้งค่า…", "Export settings…"),
             sel!(exportSettings:),
         ),
         (
             1.0,
+            "import",
             tr("นำเข้าการตั้งค่า…", "Import settings…"),
             sel!(importSettings:),
         ),
-        (2.0, tr("รีเซ็ตทั้งหมด…", "Reset all…"), sel!(resetSettings:)),
+        (
+            2.0,
+            "reset",
+            tr("รีเซ็ตทั้งหมด…", "Reset all…"),
+            sel!(resetSettings:),
+        ),
     ] {
         let frame = rect(100.0, y - 76.0 - 34.0 * at, 220.0, 30.0);
-        button(title, action, frame, &first_tab, target, mtm);
+        button(key, title, action, frame, &first_tab, target, mtm);
     }
 
     window.setDelegate(Some(ProtocolObject::from_ref(target)));
@@ -1819,6 +2087,15 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         .setInitialFirstResponder(Some(first));
     window.setInitialFirstResponder(Some(first));
     window.center();
+    PREVIEW.set(Some(Preview {
+        demo,
+        tabs: tabs.clone(),
+        mark,
+        key: String::new(),
+        row: 0,
+        focus: 0,
+        occluded: false,
+    }));
     Controls {
         window,
         tabs,

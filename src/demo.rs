@@ -235,6 +235,16 @@ fn two_desks(first: Text, second: Text) -> Vec<Desk> {
     vec![left, right]
 }
 
+/// A trackpad under the panel; the fingers move along the axis from one offset to another.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pad {
+    /// 0 lifted.
+    fingers: u8,
+    vertical: bool,
+    from: f64,
+    to: f64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Step {
     seconds: f64,
@@ -245,6 +255,7 @@ struct Step {
     /// Windows that come forward, and the selected window's preview.
     windows: Vec<Window>,
     preview: Option<(Window, Option<Ramp>)>,
+    pad: Option<Pad>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -266,6 +277,7 @@ fn step(seconds: f64, caption: Text, panels: Vec<Panel>) -> Step {
         panels,
         windows: Vec::new(),
         preview: None,
+        pad: None,
     }
 }
 
@@ -310,12 +322,73 @@ fn act(before: Panel, caption: Text, to: Option<(f64, f64)>, after: Panel) -> Sc
     scene
 }
 
+/// `value` as stored for `gesture`: "off", or the finger count and "h" or "v".
+fn swipe(value: &str) -> Scene {
+    let vertical = value.ends_with('v');
+    let fingers = match value.as_bytes().first() {
+        Some(b'3') => 3,
+        Some(b'4') => 4,
+        _ => 0,
+    };
+    let at = |selected| {
+        let mut p = panel(tiles(&[DOC, CAL, PHOTO]));
+        (p.k, p.at.1, p.selected) = (0.8, 45.0, selected);
+        if vertical {
+            p.style = Style::Titles;
+        }
+        p
+    };
+    let slide = |seconds, caption, panels, from, to| Step {
+        pad: Some(Pad {
+            // Off still shows a hand swiping, to no effect.
+            fingers: if fingers == 0 { 3 } else { fingers },
+            vertical,
+            from,
+            to,
+        }),
+        ..step(seconds, caption, panels)
+    };
+    let lifted = |mut done: Step| {
+        done.pad = Some(Pad {
+            fingers: 0,
+            vertical,
+            from: 0.0,
+            to: 0.0,
+        });
+        done
+    };
+    let steps = if fingers == 0 {
+        let caption = ("ปัด: ไม่มีอะไรเกิดขึ้น", "Swipe: nothing happens");
+        vec![
+            lifted(step(0.6, NONE, Vec::new())),
+            slide(1.8, caption, Vec::new(), -14.0, 14.0),
+        ]
+    } else {
+        let mut done = released(&at(2));
+        done.caption = ("ยกนิ้ว", "Lift");
+        vec![
+            lifted(step(0.6, NONE, Vec::new())),
+            slide(1.2, ("ปัด", "Swipe"), vec![at(1)], -14.0, 0.0),
+            slide(1.2, ("ปัดต่อ", "Keep going"), vec![at(2)], 0.0, 14.0),
+            lifted(done),
+        ]
+    };
+    Scene {
+        desks: vec![desk((0.0, 0.0, WIDTH, HEIGHT))],
+        still: steps.len().min(3) - 1,
+        steps,
+        trail: None,
+    }
+}
+
 /// The scene for a stored key and value. Keys without a picture get the empty desktop.
 fn scene(key: &str, value: &str) -> Scene {
     let on = value == "true";
     let all = || panel(tiles(&[DOC, CAL, PHOTO]));
     let list = |wins: &[Win]| basic(vec![panel(tiles(wins))]);
+    let big = || Panel { k: 1.15, ..all() };
     match key {
+        "gesture" => swipe(value),
         "style" => {
             let mut p = all();
             p.style = Style::from_name(Some(value));
@@ -394,8 +467,7 @@ fn scene(key: &str, value: &str) -> Scene {
             basic(vec![p])
         }
         "statusIcons" | "spaceNumbers" | "fullScreenIcon" | "hiddenIcon" | "windowlessIcon" => {
-            let mut p = all();
-            p.k = 1.15;
+            let mut p = big();
             if on {
                 let icons: [&[&str]; 3] = match key {
                     "statusIcons" => [&["1"], &["–", "2"], &["⤢"]],
@@ -411,9 +483,8 @@ fn scene(key: &str, value: &str) -> Scene {
             basic(vec![p])
         }
         "appBadges" => {
-            let mut p = all();
+            let mut p = big();
             p.style = Style::AppIcons;
-            p.k = 1.15;
             if on {
                 p.tiles[1].count = "3";
                 p.tiles[2].count = "12";
@@ -421,8 +492,7 @@ fn scene(key: &str, value: &str) -> Scene {
             basic(vec![p])
         }
         "tileButtons" => {
-            let mut p = all();
-            p.k = 1.15;
+            let p = big();
             let to = p.point(1);
             let mut hovered = p.clone();
             hovered.tiles[1].buttons = on;
@@ -437,8 +507,7 @@ fn scene(key: &str, value: &str) -> Scene {
             scene.steps[1].caption = ("ใช้ Pages อยู่ แล้วกด ⌘Tab", "In Pages, press ⌘Tab");
             scene
         }
-        "onePerApp" if on => list(&[DOC, CAL, PHOTO]),
-        "onePerApp" => list(&[DOC, CAL, PHOTO, NOTE]),
+        "onePerApp" => list(&[DOC, CAL, PHOTO, NOTE][..4 - usize::from(on)]),
         "minimized" | "hiddenApps" => {
             let tag = if key == "minimized" {
                 ("ย่ออยู่", "minimized")
@@ -752,8 +821,8 @@ fn explanation(key: &str) -> Text {
             "Light or dark colors for the switcher.",
         ),
         "titleText" => (
-            "ข้อความใต้แต่ละรายการ: ชื่อหน้าต่าง ชื่อแอป หรือทั้งสอง",
-            "Text on each entry: window title, app name or both.",
+            "ข้อความที่แสดงกับแต่ละรายการ: ชื่อหน้าต่าง ชื่อแอป หรือทั้งสอง",
+            "The text shown with each item: window title, app name or both.",
         ),
         "truncation" => (
             "ชื่อที่ยาวเกินจะถูกตัดด้วย … ตรงตำแหน่งที่เลือก",
@@ -827,6 +896,14 @@ fn explanation(key: &str) -> Text {
         "delay" => (
             "กด ⌘Tab แล้วปล่อยเร็ว จะสลับเลยโดยไม่เห็นหน้าต่างเลือก",
             "Release before the delay to switch without seeing the switcher.",
+        ),
+        "gesture" => (
+            "ปัดบนแทร็กแพดเพื่อเปิดตัวสลับและเลื่อน ยกนิ้วแล้วสลับ",
+            "Swipe the trackpad to open and move, lift to switch.",
+        ),
+        "haptics" => (
+            "แทร็กแพดสั่นเบา ๆ เมื่อตัวเลือกเลื่อนจากการปัด",
+            "The trackpad taps as a swipe moves the selection.",
         ),
         "fadeOut" => (
             "ปล่อยปุ่มแล้ว หน้าต่างเลือกค่อย ๆ จางหาย",
@@ -1134,6 +1211,29 @@ fn draw_panel(parent: &CALayer, panel: &Panel) {
     }
 }
 
+fn draw_pad(parent: &CALayer, pad: Pad) -> Retained<CALayer> {
+    let area = (140.0, 92.0, 120.0, 44.0);
+    ring(
+        &boxed(parent, area, (225, 225, 228), 1.0, 8.0),
+        (120, 120, 120),
+        1.0,
+    );
+    let axis = if pad.vertical { "↕" } else { "↔" };
+    label(parent, axis, (area.0 + 2.0, area.1 + 9.0, 14.0), BLACK);
+    let hand = group(parent);
+    for finger in 0..pad.fingers {
+        // Fingers side by side, across the axis of a vertical swipe too.
+        let x = 200.0 + (f64::from(finger) - f64::from(pad.fingers - 1) / 2.0) * 18.0;
+        let (x, y) = if pad.vertical {
+            (x, 114.0 + pad.to * 0.7)
+        } else {
+            (x + pad.to, 114.0)
+        };
+        boxed(&hand, (x - 6.0, y - 6.0, 12.0, 12.0), BLUE, 1.0, 6.0);
+    }
+    hand
+}
+
 fn cursor(parent: &CALayer, at: (f64, f64)) -> Retained<CAShapeLayer> {
     let path = CGMutablePath::new();
     let points = [
@@ -1256,6 +1356,25 @@ fn render(root: &CALayer, scene: &Scene, still: Option<usize>) {
                 ramped(&child, ramp);
             }
         }
+        if let Some(pad) = step.pad {
+            let hand = draw_pad(&layer, pad);
+            if still.is_none() {
+                // The dots are drawn where they end; the layer starts them back along the axis.
+                let (key, center, back) = if pad.vertical {
+                    ("position.y", HEIGHT / 2.0, (pad.to - pad.from) * 0.7)
+                } else {
+                    ("position.x", WIDTH / 2.0, pad.from - pad.to)
+                };
+                let done = from + step.seconds * 0.8;
+                let points = [
+                    (0.0, center + back),
+                    (from, center + back),
+                    (done, center),
+                    (total, center),
+                ];
+                track(&hand, key, total, &points);
+            }
+        }
         for panel in &step.panels {
             let child = group(&layer);
             draw_panel(&child, panel);
@@ -1363,9 +1482,9 @@ mod tests {
     use crate::listing::{
         Apps, FullScreen, Hidden, Minimized, MovePointer, Order, Screens, Spaces, Windowless,
     };
-    use crate::panel::{Delay, ShowOn, Size, Theme, TitleText};
+    use crate::panel::{Delay, Gesture, ShowOn, Size, Theme, TitleText};
 
-    const BOOLS: [&str; 18] = [
+    const BOOLS: [&str; 17] = [
         "statusIcons",
         "spaceNumbers",
         "fullScreenIcon",
@@ -1383,21 +1502,6 @@ mod tests {
         "searchKey",
         "mouseHover",
         "mouseClick",
-        "backgroundCapture",
-    ];
-    /// Explanation only. `KEYS` is private to settings, so the keys are listed here.
-    const WORDS: [&str; 11] = [
-        "startAtLogin",
-        "menuIcon",
-        "language",
-        "backgroundCapture",
-        "sets",
-        "sessionKeys",
-        "exceptions",
-        "disabledApps",
-        "export",
-        "import",
-        "reset",
     ];
 
     fn choices() -> Vec<(&'static str, Vec<&'static str>)> {
@@ -1411,23 +1515,17 @@ mod tests {
             "truncation" Truncation, "showOn" ShowOn, "delay" Delay, "apps" Apps,
             "spaces" Spaces, "screens" Screens, "minimized" Minimized, "hiddenApps" Hidden,
             "fullScreen" FullScreen, "windowless" Windowless, "order" Order,
-            "movePointer" MovePointer,
+            "movePointer" MovePointer, "gesture" Gesture,
         );
-        all.extend(
-            BOOLS
-                .iter()
-                .filter(|key| !WORDS.contains(key))
-                .map(|&key| (key, vec!["true", "false"])),
-        );
+        all.extend(BOOLS.iter().map(|&key| (key, vec!["true", "false"])));
         all
     }
 
     #[test]
     fn every_key_is_explained() {
-        let keys: Vec<&str> = choices().iter().map(|c| c.0).chain(WORDS).collect();
-        // The 40 stored keys, and start at login, export, import, reset.
-        assert_eq!(keys.len(), 44);
-        for key in keys {
+        // Every stored key, and the buttons that store none.
+        let buttons = ["startAtLogin", "export", "import", "reset"];
+        for key in crate::settings::keys().into_iter().chain(buttons) {
             let (thai, english) = explanation(key);
             assert!(!thai.is_empty() && !english.is_empty(), "{key}");
         }
@@ -1611,5 +1709,6 @@ mod tests {
             })
             .collect();
         sheet("movePointer-steps", false, &moves);
+        sheet("gesture", false, &cells(&["gesture"]));
     }
 }
