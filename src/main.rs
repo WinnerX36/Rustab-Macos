@@ -10,20 +10,25 @@ use std::cell::{Cell, OnceCell};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
+use std::ptr::NonNull;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use block2::RcBlock;
 use dispatch2::DispatchQueue;
-use hotkey::Command;
+use hotkey::Command as HotkeyCommand;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{AllocAnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSButton,
-    NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate, NSEvent, NSImage,
-    NSMenu, NSMenuDelegate, NSMenuItem, NSOpenSavePanelDelegate, NSPopUpButton, NSScreen,
-    NSStatusBar, NSStatusItem, NSTextDelegate, NSTextView, NSTextViewDelegate,
-    NSVariableStatusItemLength, NSWorkspace,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBeep, NSButton,
+    NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate, NSEvent,
+    NSEventMask, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSOpenSavePanelDelegate,
+    NSPopUpButton, NSRunningApplication, NSScreen, NSStatusBar, NSStatusItem, NSTabView,
+    NSTabViewDelegate, NSTabViewItem, NSTextDelegate, NSTextView, NSTextViewDelegate,
+    NSVariableStatusItemLength, NSWindowDelegate, NSWorkspace,
+    NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceApplicationKey,
+    NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
 };
 use objc2_application_services::{
     AXError, AXIsProcessTrusted, AXIsProcessTrustedWithOptions, AXUIElement,
@@ -31,7 +36,9 @@ use objc2_application_services::{
 };
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFType};
 use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
-use objc2_foundation::{NSArray, NSData, NSNotification, NSProcessInfo, NSSize, NSString, NSURL};
+use objc2_foundation::{
+    NSArray, NSData, NSNotification, NSPoint, NSProcessInfo, NSSize, NSString, NSURL,
+};
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 use panel::Style;
 use settings::Options;
@@ -48,6 +55,17 @@ static LOG: OnceLock<Mutex<File>> = OnceLock::new();
 struct Switcher {
     windows: Vec<Window>,
     selected: Option<usize>,
+    /// The tap's session number.
+    session: u32,
+    /// Pointer position at open; hovering counts only once it has moved from there.
+    opened_at: NSPoint,
+    moved: bool,
+    hover: bool,
+    click: bool,
+    /// (window ID, pid) under the last mouse-down.
+    pressed: Option<(u32, i32)>,
+    /// Watch for clicks outside the panel.
+    monitors: Vec<Retained<AnyObject>>,
 }
 
 thread_local! {
@@ -62,7 +80,7 @@ define_class!(
     // SAFETY: NSObject has no subclassing requirements and MenuTarget has no Drop.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    struct MenuTarget;
+    pub(crate) struct MenuTarget;
 
     impl MenuTarget {
         #[unsafe(method(reportBug:))]
@@ -85,7 +103,48 @@ define_class!(
 
         #[unsafe(method(openSettings:))]
         fn open_settings(&self, _sender: Option<&AnyObject>) {
-            settings::open(self, ProtocolObject::from_ref(self));
+            settings::open(self);
+        }
+
+        #[unsafe(method(recordShortcut:))]
+        fn record_shortcut(&self, _sender: Option<&AnyObject>) {
+            settings::record_shown();
+        }
+
+        #[unsafe(method(addSet:))]
+        fn add_set(&self, _sender: Option<&AnyObject>) {
+            settings::add_set();
+        }
+
+        #[unsafe(method(removeSet:))]
+        fn remove_set(&self, _sender: Option<&AnyObject>) {
+            settings::remove_set();
+        }
+
+        #[unsafe(method(setToggle:))]
+        fn set_toggle(&self, sender: &NSButton) {
+            settings::set_toggle(sender);
+        }
+
+        #[unsafe(method(frontChanged:))]
+        fn front_changed(&self, _notification: &NSNotification) {
+            autoreleasepool(|_| refresh_blocked());
+        }
+
+        #[unsafe(method(appTerminated:))]
+        fn app_terminated(&self, notification: &NSNotification) {
+            autoreleasepool(|_| {
+                // SAFETY: an immutable AppKit constant.
+                let key = unsafe { NSWorkspaceApplicationKey };
+                let app = notification
+                    .userInfo()
+                    .and_then(|info| info.objectForKey(key))
+                    .and_then(|app| app.downcast::<NSRunningApplication>().ok());
+                if let Some(app) = app {
+                    let pid = app.processIdentifier();
+                    remove(|window| window.pid == pid);
+                }
+            });
         }
 
         #[unsafe(method(setChoice:))]
@@ -104,8 +163,8 @@ define_class!(
         }
 
         #[unsafe(method(addApps:))]
-        fn add_apps(&self, _sender: Option<&AnyObject>) {
-            settings::add_apps(ProtocolObject::from_ref(self));
+        fn add_apps(&self, sender: &NSButton) {
+            settings::add_apps(ProtocolObject::from_ref(self), sender.tag() == 1);
         }
     }
 
@@ -116,7 +175,28 @@ define_class!(
     unsafe impl NSTextDelegate for MenuTarget {
         #[unsafe(method(textDidChange:))]
         fn text_did_change(&self, _notification: &NSNotification) {
-            settings::save_exceptions();
+            settings::save_lists();
+        }
+    }
+
+    // SAFETY: the methods match the optional NSWindowDelegate signatures.
+    unsafe impl NSWindowDelegate for MenuTarget {
+        #[unsafe(method(windowDidResignKey:))]
+        fn window_did_resign_key(&self, _notification: &NSNotification) {
+            settings::stop_recording();
+        }
+
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, _notification: &NSNotification) {
+            settings::stop_recording();
+        }
+    }
+
+    // SAFETY: the method matches the optional NSTabViewDelegate signature.
+    unsafe impl NSTabViewDelegate for MenuTarget {
+        #[unsafe(method(tabView:didSelectTabViewItem:))]
+        fn did_select_tab(&self, _tabs: &NSTabView, _item: Option<&NSTabViewItem>) {
+            settings::stop_recording();
         }
     }
 
@@ -172,6 +252,10 @@ fn main() {
     app.setMainMenu(Some(&edit_menu(mtm)));
     // The delegate is held weakly; `menu_bar` keeps it alive past `app.run()`.
     app.setDelegate(Some(ProtocolObject::from_ref(&*menu_bar.1)));
+    // Before the tap starts.
+    hotkey::set_config(settings::config());
+    observe_apps(&menu_bar.1);
+    refresh_blocked();
 
     // SAFETY: the system-wide element sets the timeout for all AX messaging.
     let error = unsafe { AXUIElement::new_system_wide().set_messaging_timeout(0.15) };
@@ -302,6 +386,7 @@ fn refresh_menu(menu: &NSMenu) {
     // SAFETY: AXIsProcessTrusted has no preconditions.
     let trusted = unsafe { AXIsProcessTrusted() };
     let status = status_text(
+        &settings::first_label(MainThreadMarker::new().expect("main thread")),
         trusted,
         hotkey::tap_running(),
         CGPreflightScreenCaptureAccess(),
@@ -330,15 +415,15 @@ fn set_checked(item: &NSMenuItem, on: bool) {
     });
 }
 
-fn status_text(trusted: bool, tap: bool, screen_recording: bool) -> String {
+fn status_text(shortcut: &str, trusted: bool, tap: bool, screen_recording: bool) -> String {
     if !trusted {
         "○ ขาดสิทธิ์ Accessibility".into()
     } else if !tap {
-        "○ ⌘Tab ใช้ไม่ได้".into()
+        format!("○ {shortcut} ใช้ไม่ได้")
     } else if !screen_recording {
-        "● ใช้งานอยู่ (⌘Tab) · ไม่มีสิทธิ์ Screen Recording".into()
+        format!("● ใช้งานอยู่ ({shortcut}) · ไม่มีสิทธิ์ Screen Recording")
     } else {
-        "● ใช้งานอยู่ (⌘Tab)".into()
+        format!("● ใช้งานอยู่ ({shortcut})")
     }
 }
 
@@ -454,28 +539,72 @@ fn mark_other_screens(list: &mut [Window]) {
     }
 }
 
-pub(crate) fn dispatch(command: Command) {
+fn observe_apps(target: &MenuTarget) {
+    let center = NSWorkspace::sharedWorkspace().notificationCenter();
+    // SAFETY: immutable AppKit constants.
+    let observed = unsafe {
+        [
+            (
+                sel!(frontChanged:),
+                NSWorkspaceDidActivateApplicationNotification,
+            ),
+            (
+                sel!(frontChanged:),
+                NSWorkspaceActiveSpaceDidChangeNotification,
+            ),
+            (
+                sel!(appTerminated:),
+                NSWorkspaceDidTerminateApplicationNotification,
+            ),
+        ]
+    };
+    for (selector, name) in observed {
+        // SAFETY: the target implements both selectors and lives as long as the app.
+        unsafe { center.addObserver_selector_name_object(target, selector, Some(name), None) };
+    }
+}
+
+/// Turns the shortcuts off while a listed app is in front.
+pub(crate) fn refresh_blocked() {
+    let text = settings::disabled_apps();
+    let blocked = !text.is_empty()
+        && NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .is_some_and(|app| {
+                let id = app.bundleIdentifier().map(|id| id.to_string());
+                let pid = app.processIdentifier();
+                id.is_some_and(|id| listing::blocked(&text, &id, || windows::is_full_screen(pid)))
+            });
+    hotkey::set_blocked(blocked);
+}
+
+pub(crate) fn dispatch(command: HotkeyCommand) {
     // Release AppKit objects now; an idle agent app may not drain its pool for a long time.
     autoreleasepool(|_| match command {
-        Command::Next => step(true),
-        Command::Prev => step(false),
-        Command::Commit => {
-            if let Some(switcher) = close()
-                && let Some(window) = switcher
-                    .selected
-                    .and_then(|selected| switcher.windows.get(selected))
-            {
-                remember(window.id);
-                if let Err((step, code)) = windows::focus(window) {
-                    log(format!("focus error step={step} code={code}"));
-                }
-            }
+        HotkeyCommand::Open {
+            set,
+            forward,
+            session,
+        } => open(set, forward, session),
+        HotkeyCommand::Next | HotkeyCommand::Right => {
+            select(|len, at| windows::next(len, at).unwrap_or(at));
         }
-        Command::Cancel => {
+        HotkeyCommand::Prev | HotkeyCommand::Left => {
+            select(|len, at| windows::prev(len, at).unwrap_or(at));
+        }
+        HotkeyCommand::Up => select(|_, at| panel::vertical(at, false)),
+        HotkeyCommand::Down => select(|_, at| panel::vertical(at, true)),
+        HotkeyCommand::Commit => commit(),
+        HotkeyCommand::Cancel => {
             close();
         }
-        // Not wired yet.
-        _ => log(format!("command {command:?}")),
+        HotkeyCommand::Close => act(windows::Action::Close),
+        HotkeyCommand::Minimize => act(windows::Action::Minimize),
+        HotkeyCommand::FullScreen => act(windows::Action::FullScreen),
+        HotkeyCommand::Quit => quit(),
+        HotkeyCommand::Hide => toggle_hidden(),
+        HotkeyCommand::Recorded(shortcut) => settings::recorded(shortcut),
+        HotkeyCommand::RecordCancel => settings::stop_recording(),
     });
 }
 
@@ -489,31 +618,227 @@ fn remember(id: u32) {
     RECENT.set(recent);
 }
 
+/// Runs `action` on the open switcher, which is moved out meanwhile.
+fn with_switcher<T>(action: impl FnOnce(&mut Switcher) -> T) -> Option<T> {
+    let mut switcher = SWITCHER.take()?;
+    let result = action(&mut switcher);
+    SWITCHER.set(Some(switcher));
+    Some(result)
+}
+
 fn close() -> Option<Switcher> {
     let switcher = SWITCHER.take();
     capture::cancel();
     panel::hide();
+    if let Some(switcher) = &switcher {
+        for monitor in &switcher.monitors {
+            // SAFETY: each monitor was installed at open and is removed once.
+            unsafe { NSEvent::removeMonitor(monitor) };
+        }
+        // Releasing the modifiers must not commit again.
+        hotkey::end_session(switcher.session);
+    }
     switcher
 }
 
-fn step(forward: bool) {
-    let started = Instant::now();
-    if let Some(mut switcher) = SWITCHER.take() {
+fn commit() {
+    if let Some(switcher) = close()
+        && let Some(window) = switcher
+            .selected
+            .and_then(|selected| switcher.windows.get(selected))
+    {
+        remember(window.id);
+        if let Err((step, code)) = windows::focus(window) {
+            log(format!("focus error step={step} code={code}"));
+        }
+    }
+}
+
+fn select(target: impl FnOnce(usize, usize) -> usize) {
+    with_switcher(|switcher| {
         let len = switcher.windows.len();
-        switcher.selected = switcher.selected.and_then(|selected| {
-            if forward {
-                windows::next(len, selected)
-            } else {
-                windows::prev(len, selected)
-            }
-        });
-        let selected = switcher.selected;
-        SWITCHER.set(Some(switcher));
-        panel::update(selected);
+        switcher.selected = switcher.selected.map(|at| target(len, at));
+        panel::update(switcher.selected);
+    });
+}
+
+/// Cancels on a mouse press anywhere but the panel. The press still reaches its target.
+fn watch_outside_clicks() -> Vec<Retained<AnyObject>> {
+    let mask =
+        NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
+    // Later, so a monitor is not removed from inside its own handler.
+    let cancel = || DispatchQueue::main().exec_async(|| dispatch(HotkeyCommand::Cancel));
+    let elsewhere = RcBlock::new(move |_: NonNull<NSEvent>| cancel());
+    let here = RcBlock::new(move |event: NonNull<NSEvent>| {
+        let mtm = MainThreadMarker::new().expect("main thread");
+        // SAFETY: AppKit passes a valid event.
+        let window = unsafe { event.as_ref() }.window(mtm);
+        if !window.is_some_and(|window| panel::is_panel(&window)) {
+            cancel();
+        }
+        event.as_ptr()
+    });
+    let global = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &elsewhere);
+    // SAFETY: the block returns the event it was given.
+    let local = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &here) };
+    global.into_iter().chain(local).collect()
+}
+
+pub(crate) fn mouse_moved(point: NSPoint) {
+    with_switcher(|switcher| {
+        switcher.moved |= NSEvent::mouseLocation() != switcher.opened_at;
+        if switcher.hover
+            && switcher.moved
+            && let Some(at) = panel::tile_at(point)
+            && switcher.selected != Some(at)
+        {
+            switcher.selected = Some(at);
+            panel::update(switcher.selected);
+        }
+    });
+}
+
+/// (window ID, pid) of the entry at a point in the panel.
+fn entry_at(switcher: &Switcher, point: NSPoint) -> Option<(usize, (u32, i32))> {
+    let at = panel::tile_at(point)?;
+    let window = switcher.windows.get(at)?;
+    Some((at, (window.id, window.pid)))
+}
+
+pub(crate) fn mouse_down(point: NSPoint) {
+    with_switcher(|switcher| {
+        switcher.pressed = entry_at(switcher, point).map(|(_, entry)| entry);
+    });
+}
+
+pub(crate) fn mouse_up(point: NSPoint) {
+    let clicked = with_switcher(|switcher| {
+        let pressed = switcher.pressed.take();
+        let (at, entry) = entry_at(switcher, point)?;
+        (switcher.click && pressed == Some(entry)).then(|| switcher.selected = Some(at))
+    });
+    if clicked.flatten().is_some() {
+        autoreleasepool(|_| commit());
+    }
+}
+
+/// An action that cannot be done.
+fn unavailable() {
+    NSBeep();
+}
+
+/// (window ID, pid) of the selected entry.
+fn selected_entry() -> Option<(u32, i32)> {
+    with_switcher(|switcher| {
+        let window = switcher.windows.get(switcher.selected?)?;
+        Some((window.id, window.pid))
+    })?
+}
+
+fn act(action: windows::Action) {
+    with_switcher(|switcher| {
+        let Some(window) = switcher.selected.and_then(|at| switcher.windows.get(at)) else {
+            return;
+        };
+        let (id, session) = (window.id, switcher.session);
+        let done = move |done| {
+            DispatchQueue::main().exec_async(move || autoreleasepool(|_| acted(session, id, done)));
+        };
+        if window.pid as u32 == std::process::id() || !windows::act(window, action, done) {
+            unavailable();
+        }
+    });
+}
+
+fn acted(session: u32, id: u32, done: windows::Done) {
+    if with_switcher(|switcher| switcher.session) != Some(session) {
         return;
     }
+    match done {
+        windows::Done::Failed => unavailable(),
+        windows::Done::Gone => remove(|window| window.id == id),
+        windows::Done::Minimized(on) => change(|w| w.id == id, |w| w.minimized = on),
+        windows::Done::OtherSpace(on) => change(|w| w.id == id, |w| w.other_space = on),
+    }
+}
 
-    let rules = settings::rules();
+fn change(which: impl Fn(&windows::Info) -> bool, edit: impl Fn(&mut windows::Info)) {
+    with_switcher(|switcher| {
+        for window in &mut switcher.windows {
+            if which(&window.info) {
+                edit(&mut window.info);
+            }
+        }
+        panel::update_list(&switcher.windows, switcher.selected, Options::load());
+    });
+}
+
+/// Drops entries that are really gone; closes the switcher when none is left.
+fn remove(gone: impl Fn(&windows::Info) -> bool) {
+    let empty = with_switcher(|switcher| {
+        let keep: Vec<bool> = switcher.windows.iter().map(|w| !gone(&w.info)).collect();
+        if keep.iter().all(|&keep| keep) {
+            return false;
+        }
+        switcher.selected = listing::selection_after_removal(&keep, switcher.selected);
+        let mut keep = keep.into_iter();
+        switcher.windows.retain(|_| keep.next() == Some(true));
+        if !switcher.windows.is_empty() {
+            panel::update_list(&switcher.windows, switcher.selected, Options::load());
+        }
+        switcher.windows.is_empty()
+    });
+    if empty == Some(true) {
+        close();
+    }
+}
+
+/// The selected entry's app, unless it is rustab itself.
+fn selected_app() -> Option<Retained<NSRunningApplication>> {
+    let (_, pid) = selected_entry()?;
+    if pid as u32 == std::process::id() {
+        return None;
+    }
+    NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+}
+
+/// The entries leave when the app reports that it has terminated.
+fn quit() {
+    if selected_entry().is_none() {
+        return;
+    }
+    let quit = selected_app().is_some_and(|app| {
+        let finder = app
+            .bundleIdentifier()
+            .is_some_and(|id| id.to_string() == "com.apple.finder");
+        !finder && app.terminate()
+    });
+    if !quit {
+        unavailable();
+    }
+}
+
+fn toggle_hidden() {
+    if selected_entry().is_none() {
+        return;
+    }
+    let Some(app) = selected_app() else {
+        return unavailable();
+    };
+    let hidden = app.isHidden();
+    let sent = if hidden { app.unhide() } else { app.hide() };
+    if !sent {
+        return unavailable();
+    }
+    let pid = app.processIdentifier();
+    change(|w| w.pid == pid, |w| w.hidden = !hidden);
+}
+
+fn open(set: usize, forward: bool, session: u32) {
+    let started = Instant::now();
+    close();
+
+    let rules = settings::rules_for(set);
     let mut list = windows::list(rules.needs());
     let other = list.iter().filter(|window| window.other_space).count();
     log(format!(
@@ -547,16 +872,28 @@ fn step(forward: bool) {
         .into_iter()
         .filter_map(|i| entries[i].take())
         .collect();
-    if !list.is_empty() {
-        let requests = panel::show(&list, selected, Options::load());
-        log(format!(
-            "panel shown elapsed_ms={:.2}",
-            started.elapsed().as_secs_f64() * 1000.0
-        ));
-        capture::start(requests, started);
-    }
+    let requests = (!list.is_empty())
+        .then(|| panel::show(&list, selected, Options::load()))
+        .flatten();
+    // Nothing on screen: the tap must not go on swallowing keys.
+    let Some(requests) = requests else {
+        return hotkey::end_session(session);
+    };
+    log(format!(
+        "panel shown elapsed_ms={:.2}",
+        started.elapsed().as_secs_f64() * 1000.0
+    ));
+    capture::start(requests, started);
+    let (hover, click) = settings::mouse();
     SWITCHER.set(Some(Switcher {
         windows: list,
         selected,
+        session,
+        opened_at: NSEvent::mouseLocation(),
+        moved: false,
+        hover,
+        click,
+        pressed: None,
+        monitors: watch_outside_clicks(),
     }));
 }

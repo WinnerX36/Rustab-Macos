@@ -21,14 +21,13 @@ impl Modifiers {
     }
 }
 
-/// `hold` must not be empty; `key` is a virtual keycode below 256.
+/// `hold` is empty only in a recording that is refused; `key` is a virtual keycode below 256.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Shortcut {
     pub(crate) hold: Modifiers,
     pub(crate) key: u16,
 }
 
-#[allow(dead_code)] // For the Settings wiring.
 impl Shortcut {
     /// Text kept in NSUserDefaults, such as "command+shift+48".
     pub(crate) fn to_text(self) -> String {
@@ -76,7 +75,6 @@ impl Shortcut {
     }
 }
 
-#[allow(dead_code)] // For the Settings wiring.
 fn symbols(hold: Modifiers) -> String {
     [
         (hold.control, '⌃'),
@@ -89,7 +87,6 @@ fn symbols(hold: Modifiers) -> String {
     .collect()
 }
 
-#[allow(dead_code)] // For the Settings wiring.
 fn named(key: u16) -> Option<&'static str> {
     Some(match key {
         48 => "⇥",
@@ -147,7 +144,6 @@ unsafe extern "C" {
 }
 
 /// The character on `key` in the ASCII-capable layout, so a Thai layout still shows "W".
-#[allow(dead_code)] // For the Settings wiring.
 fn typed(key: u16) -> Option<String> {
     const ACTION_DISPLAY: u16 = 3;
     const NO_DEAD_KEYS: u32 = 1;

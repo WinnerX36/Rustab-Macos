@@ -2,13 +2,14 @@ use std::cell::Cell;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{AllocAnyThread, MainThreadMarker, MainThreadOnly, msg_send};
+use objc2::{AllocAnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSAccessibility, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua,
     NSAppearanceNameDarkAqua, NSBackingStoreType, NSColor, NSEvent, NSFont, NSImage,
     NSImageScaling, NSImageView, NSLineBreakMode, NSPanel, NSPopUpMenuWindowLevel,
-    NSRunningApplication, NSScreen, NSTextAlignment, NSTextField, NSView, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSRunningApplication, NSScreen, NSTextAlignment, NSTextField, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString};
@@ -18,6 +19,41 @@ use crate::windows::Window;
 
 const GAP: f64 = 12.0;
 const HEADER_GAP: f64 = 8.0;
+
+define_class!(
+    // SAFETY: NSVisualEffectView may be subclassed and Effect has no Drop.
+    #[unsafe(super(NSVisualEffectView))]
+    #[thread_kind = MainThreadOnly]
+    struct Effect;
+
+    impl Effect {
+        // Tiles and labels never take the mouse.
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> *const Effect {
+            self
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            crate::mouse_moved(event.locationInWindow());
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            crate::mouse_down(event.locationInWindow());
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            crate::mouse_up(event.locationInWindow());
+        }
+    }
+);
 
 /// A setting with fixed choices: stored value and the text shown for it.
 macro_rules! choice {
@@ -217,6 +253,28 @@ struct Layout {
     /// Window index of the first visible tile.
     first: usize,
     tiles: Vec<Frame>,
+    /// Every row, on this page or not, as tile centers from the middle of the panel.
+    rows: Vec<Vec<f64>>,
+}
+
+/// The entry one row down or up, wrapping, whose center is nearest.
+fn vertical_target(rows: &[Vec<f64>], selected: usize, down: bool) -> usize {
+    let mut first = 0;
+    let found = rows.iter().enumerate().find_map(|(row, centers)| {
+        let column = selected.checked_sub(first)?;
+        first += centers.len();
+        centers.get(column).map(|&x| (row, x))
+    });
+    let Some((row, x)) = found else {
+        return selected;
+    };
+    let target = (row + if down { 1 } else { rows.len() - 1 }) % rows.len();
+    let before: usize = rows[..target].iter().map(Vec::len).sum();
+    let nearest = rows[target]
+        .iter()
+        .enumerate()
+        .min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs()));
+    before + nearest.map_or(0, |(column, _)| column)
 }
 
 fn aspect((w, h): (f64, f64)) -> f64 {
@@ -294,7 +352,16 @@ fn layout(sizes: &[(f64, f64)], max: (f64, f64), selected: Option<usize>, m: &Me
                 x += w + GAP;
             }
         }
+        let centers = |(_, widths, total): &(usize, Vec<f64>, f64)| {
+            let mut x = -total / 2.0;
+            let center = |&w: &f64| {
+                x += w + GAP;
+                x - GAP - w / 2.0
+            };
+            widths.iter().map(center).collect()
+        };
         return Layout {
+            rows: rows.iter().map(centers).collect(),
             size,
             thumb_height,
             first: visible.first().map_or(0, |row| row.0),
@@ -330,10 +397,12 @@ fn title_layout(
         thumb_height: 0.0,
         first,
         tiles,
+        rows: vec![vec![0.0]; count],
     }
 }
 
 struct Item {
+    id: u32,
     title: String,
     /// Spoken after the title.
     state: &'static str,
@@ -351,7 +420,7 @@ struct Tile {
 
 struct Ui {
     panel: Retained<NSPanel>,
-    effect: Retained<NSVisualEffectView>,
+    effect: Retained<Effect>,
     items: Vec<Item>,
     tiles: Vec<Tile>,
     selected: Option<usize>,
@@ -390,41 +459,99 @@ pub(crate) fn warm_up() {
     UI.set(Some(ui));
 }
 
-/// A thumbnail to capture: window index, window ID and pixel size.
-pub(crate) type Request = (usize, u32, usize, usize);
+/// A thumbnail to capture: window ID and pixel size.
+pub(crate) type Request = (u32, usize, usize);
 
-/// Shows the panel with icons and returns the thumbnails it wants.
-pub(crate) fn show(windows: &[Window], selected: Option<usize>, options: Options) -> Vec<Request> {
+fn item(window: &Window, options: Options) -> Item {
+    Item {
+        id: window.id,
+        title: title_text(&window.app_name, &window.title, options.title_text),
+        state: if window.id == 0 {
+            ", no window"
+        } else if window.minimized {
+            ", minimized"
+        } else if window.hidden {
+            ", hidden"
+        } else {
+            ""
+        },
+        badge: window.minimized && options.status_icons,
+        size: window.size,
+        icon: NSRunningApplication::runningApplicationWithProcessIdentifier(window.pid)
+            .and_then(|app| app.icon()),
+        thumbnail: None,
+    }
+}
+
+/// Redraws the open panel after its entries changed, keeping the thumbnails and the screen.
+pub(crate) fn update_list(windows: &[Window], selected: Option<usize>, options: Options) {
+    let mtm = MainThreadMarker::new().expect("main thread");
+    with_ui(|ui| {
+        let mut old = std::mem::take(&mut ui.items);
+        ui.items = windows
+            .iter()
+            .map(|window| {
+                let mut item = item(window, options);
+                item.thumbnail = old
+                    .iter_mut()
+                    .find(|old| old.id == item.id)
+                    .and_then(|old| old.thumbnail.take());
+                item
+            })
+            .collect();
+        ui.selected = selected;
+        if ui.style == Style::Titles {
+            ui.widest = title_widest(ui, mtm);
+        }
+        rebuild(ui, mtm);
+    });
+}
+
+/// The entry drawn at a point in panel coordinates.
+pub(crate) fn tile_at(point: NSPoint) -> Option<usize> {
+    let mut found = None;
+    with_ui(|ui| {
+        let inside = |tile: &Tile| {
+            let f = tile.view.frame();
+            point.x >= f.origin.x
+                && point.x < f.origin.x + f.size.width
+                && point.y >= f.origin.y
+                && point.y < f.origin.y + f.size.height
+        };
+        found = ui.tiles.iter().position(inside).map(|at| ui.first + at);
+    });
+    found
+}
+
+pub(crate) fn vertical(selected: usize, down: bool) -> usize {
+    let mut target = selected;
+    with_ui(|ui| target = vertical_target(&current_layout(ui).rows, selected, down));
+    target
+}
+
+pub(crate) fn is_panel(window: &NSWindow) -> bool {
+    let mut own = false;
+    with_ui(|ui| own = std::ptr::addr_eq(&*ui.panel, window));
+    own
+}
+
+/// Shows the panel with icons and returns the thumbnails it wants; None without a screen.
+pub(crate) fn show(
+    windows: &[Window],
+    selected: Option<usize>,
+    options: Options,
+) -> Option<Vec<Request>> {
     let mtm = MainThreadMarker::new().expect("main thread");
     let mut ui = UI.take().unwrap_or_else(|| Box::new(create(mtm)));
     let Some((screen, scale)) = screen(mtm) else {
         UI.set(Some(ui));
-        return Vec::new();
+        return None;
     };
     ui.screen = screen;
     ui.max = (screen.size.width * 0.9, screen.size.height * 0.85);
     ui.selected = selected;
     ui.scale = scale;
-    ui.items = windows
-        .iter()
-        .map(|window| Item {
-            title: title_text(&window.app_name, &window.title, options.title_text),
-            state: if window.id == 0 {
-                ", no window"
-            } else if window.minimized {
-                ", minimized"
-            } else if window.hidden {
-                ", hidden"
-            } else {
-                ""
-            },
-            badge: window.minimized && options.status_icons,
-            size: window.size,
-            icon: NSRunningApplication::runningApplicationWithProcessIdentifier(window.pid)
-                .and_then(|app| app.icon()),
-            thumbnail: None,
-        })
-        .collect();
+    ui.items = windows.iter().map(|window| item(window, options)).collect();
     let style = options.style;
     ui.style = style;
     ui.metrics = Metrics::new(style, options.size);
@@ -445,17 +572,16 @@ pub(crate) fn show(windows: &[Window], selected: Option<usize>, options: Options
     let requests = windows
         .iter()
         .filter(|_| style == Style::Thumbnails)
-        .enumerate()
-        .filter(|(_, window)| !window.minimized && window.id != 0)
-        .map(|(index, window)| {
+        .filter(|window| !window.minimized && window.id != 0)
+        .map(|window| {
             let thumb = thumb_width(window.size, ui.thumb_height, &ui.metrics);
             let (w, h) = fit(window.size, (thumb, ui.thumb_height));
             let pixels = |points: f64| (points * scale).round().max(1.0) as usize;
-            (index, window.id, pixels(w), pixels(h))
+            (window.id, pixels(w), pixels(h))
         })
         .collect();
     UI.set(Some(ui));
-    requests
+    Some(requests)
 }
 
 pub(crate) fn update(selected: Option<usize>) {
@@ -477,9 +603,10 @@ pub(crate) fn update(selected: Option<usize>) {
     });
 }
 
-pub(crate) fn set_thumbnail(index: usize, image: &CGImage) {
+pub(crate) fn set_thumbnail(id: u32, image: &CGImage) {
     with_ui(|ui| {
-        let Some(item) = ui.items.get_mut(index) else {
+        let found = ui.items.iter().position(|item| item.id == id);
+        let Some((index, item)) = found.map(|index| (index, &mut ui.items[index])) else {
             return;
         };
         let size = NSSize::new(
@@ -577,7 +704,23 @@ fn create(mtm: MainThreadMarker) -> Ui {
     panel.setHasShadow(true);
     panel.setHidesOnDeactivate(false);
 
-    let effect = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
+    let effect = Effect::alloc(mtm).set_ivars(());
+    // SAFETY: NSVisualEffectView's designated initializer.
+    let effect: Retained<Effect> = unsafe { msg_send![super(effect), initWithFrame: frame] };
+    let options = NSTrackingAreaOptions::MouseMoved
+        | NSTrackingAreaOptions::ActiveAlways
+        | NSTrackingAreaOptions::InVisibleRect;
+    // SAFETY: the owner handles mouseMoved: and owns the area.
+    let area = unsafe {
+        NSTrackingArea::initWithRect_options_owner_userInfo(
+            NSTrackingArea::alloc(),
+            frame,
+            options,
+            Some(&effect),
+            None,
+        )
+    };
+    effect.addTrackingArea(&area);
     effect.setState(NSVisualEffectState::Active);
     panel.setContentView(Some(&effect));
 
@@ -1073,6 +1216,29 @@ mod tests {
         for &mode in TitleText::ALL {
             assert_eq!(title_text("App", "", mode), "App");
         }
+    }
+
+    #[test]
+    fn up_and_down_follow_the_rows() {
+        // Four, four and one tile.
+        let rows = layout(&[WIDE; 9], MAX, Some(0), &thumbs()).rows;
+        assert_eq!(rows.iter().map(Vec::len).collect::<Vec<_>>(), [4, 4, 1]);
+        for (from, down, to) in [
+            (0, true, 4),
+            (7, true, 8),
+            (8, true, 1),
+            (0, false, 8),
+            (4, false, 0),
+            (9, true, 9),
+        ] {
+            assert_eq!(vertical_target(&rows, from, down), to, "{from} {down}");
+        }
+        // Rows on another page are reachable.
+        let paged = layout(&[WIDE; 100], MAX, Some(0), &thumbs());
+        assert!(vertical_target(&paged.rows, 0, false) >= paged.tiles.len());
+        let titles = title_layout(40, 400.0, MAX, Some(0), &titles()).rows;
+        assert_eq!(vertical_target(&titles, 39, true), 0);
+        assert_eq!(vertical_target(&titles, 16, true), 17);
     }
 
     #[test]

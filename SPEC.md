@@ -3,21 +3,30 @@
 Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, fast, zero idle CPU.
 
 ## Behavior
-- Command+Tab: open list, select the second entry (previous window). Repeat moves down, wraps.
-- Command+Shift+Tab: move up, wraps. If it opens the list, it selects the last entry.
-- Release Command: focus the selected window; unminimize it first when minimized.
-- Esc while open: cancel. Esc and Tab are swallowed only while the switcher is active or for the Command+Tab chord.
-- While open, other keys pressed with Command are swallowed (no Cmd+Q/W/H into the front app). A key other than
-  Esc without Command means the release was missed: cancel and clear active; the key passes through (a held,
-  already swallowed Tab stays swallowed).
-- Command+Tab with Option or Control also held is not ours: pass it through.
+- Up to nine shortcut sets; the default is one, ⌘Tab. A set's shortcut opens the list and selects the second entry
+  (previous window); repeat moves on, wraps; with Shift also held it moves back, and opening that way selects the
+  last entry. A shortcut needs Command, Option or Control. Each set has a release action (switch, or stay open)
+  and may override `apps`, `spaces` and `screens`.
+- Release the modifiers: focus the selected window; unminimize it first when minimized. Return or Space does the
+  same; Esc cancels.
+- While open, keys are swallowed. A key other than Esc without the held modifiers means the release was missed:
+  cancel; the key passes through. A chord with an extra Command, Option or Control is not ours.
+- Keys while open: arrows (on) and H J K L (off) move by the tile layout, up/down between rows (Titles: by row),
+  wrapping. W close, M minimize, F full screen, Q quit app, H hide app (on; with vim on, H moves). The switcher
+  stays open and an entry leaves only when its window or app is really gone; closes when none is left. Window
+  actions need the AX element with that window ID, else a beep (often a window on another Space). Quit is
+  `terminate()` only, never Finder; nothing acts on rustab itself.
+- Mouse: hover selects (off) once the pointer has moved since open; a click switches on mouse-up in the same tile
+  (on); a click outside the panel cancels and still reaches what is under it.
+- Disabled apps: while a listed app is in front (`bundle.id | fullscreen`: only while it is full screen) the
+  shortcuts do not open the switcher. Updated on app activation, Space change and list change.
 - Lists windows on the current Space (front to back), then windows on other Spaces (full-screen ones included),
   then minimized windows. Selecting a window on another Space moves to that Space.
 - Other-Space windows are ordered by recent use: the in-memory list (64 IDs) records the frontmost current-Space
   window on open and the chosen window on commit; unknown windows go last. Switches made outside rustab are not seen.
 - Opening the app again while it runs (Finder, Spotlight, `open`) shows the menu bar menu at the pointer.
 - Menu bar item: status line, style choice, "ตั้งค่า…", "เปิดเองตอน login" (off until clicked), Report Bug, Quit.
-  Status is read each time the menu opens: working, missing Accessibility, or ⌘Tab not working; a missing
+  Status is read each time the menu opens: working, missing Accessibility, or the shortcut not working (the first set's label); a missing
   Screen Recording grant is appended to the working text.
 - Which windows are listed (`src/listing.rs`; same storage and read rules; default first):
   - `apps`: `all`, `active` (frontmost app at open), `others`.
@@ -50,25 +59,30 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
   - `titleText`: `window` (app name when empty), `app`, `both` ("app - title", app name when empty).
   - `truncation`: `end`, `middle`, `start`.
   - `statusIcons` (bool, default true): off hides the minimized badge and its space.
+  - `sets` (string): one line per set, `shortcut,release,apps,spaces,screens`, e.g. `command+48,switch,,,`
+    (48 is the Tab key code; `switch` or `stay`; an empty filter follows the general setting). Unusable and
+    repeated lines are dropped; with none left, ⌘Tab.
+  - `arrows` (true), `vim` (false), `actionKeys` (true), `mouseHover` (false), `mouseClick` (true): bools.
+  - `disabledApps` (string, empty): one rule per line, `bundle.id` or `bundle.id | fullscreen`.
 - Styles:
   - Thumbnails: grid of window tiles with images.
   - App Icons: grid of large app icons with the selected window's name under it. No window images are captured.
   - Titles: vertical list, one row per window (app icon, title, minimized badge). Width follows the longest
     title within 320-640 pt (scaled by size); longer lists show fixed pages of rows. No window images are captured.
 - Settings window: one non-resizable panel, created on first use and reused, closed with its button or Esc.
-  Tabs "หน้าตา" (appearance) and "หน้าต่าง" (which windows); it shows the stored values each time it opens and
-  follows the menu. The exceptions text is saved on every change; "เพิ่มแอป…" appends the bundle IDs of apps chosen
+  Tabs "หน้าตา" (appearance), "หน้าต่าง" (which windows) and "ปุ่ม" (shortcuts, keys, mouse, disabled apps); it shows the stored values each time it opens and
+  follows the menu. Recording a shortcut ends with Esc, a tab or set change, or the window losing focus. The text lists are saved on every change; "เพิ่มแอป…" appends the bundle IDs of apps chosen
   from /Applications (system apps included). In the text view Tab leaves the field and Esc closes the window. A main menu with an Edit
   menu (never drawn) provides the editing shortcuts.
 
 ## Architecture
 - `src/hotkey.rs`: active CGEventTap (session tap, head insert, default option) for keyDown, keyUp and flagsChanged on
-  its own thread with its own CFRunLoop. The callback only updates an atomic/thread-local "active" flag, swallows keys,
-  and posts `Command::{Next, Prev, Commit, Cancel}` in order to the main queue with dispatch2. No AX, AppKit,
-  blocking or allocation-heavy work in the callback. On tapDisabledByTimeout/UserInput: re-enable tap, post Cancel
-  if active, clear active. Swallow the keyUp of every Tab and Esc keyDown we
-  swallowed. Other swallowed keys keep no state: their stray keyUp reaches the app and is harmless.
-- `src/windows.rs`: `list(Needs) -> Vec<Window>` (extra queries only when a setting needs them) and `focus(&Window)`. Queried on demand only; no observers, no polling.
+  its own thread with its own CFRunLoop. The callback only runs the key engine over the applied `Config`, swallows
+  keys, and posts `Command`s in order to the main queue with dispatch2. No AX, AppKit, blocking or
+  allocation-heavy work in the callback. On tapDisabledByTimeout/UserInput: re-enable tap, cancel an open session.
+  Every swallowed keyDown has its keyUp swallowed. Main ends the session on every close it starts.
+- `src/keys.rs`: shortcuts, their stored text and labels.
+- `src/windows.rs`: `list(Needs) -> Vec<Window>` (extra queries only when a setting needs them) and `focus(&Window)`. Queried on demand only. Window actions run on their own thread; close polls up to 10 s for the window to go.
   CGWindowListCopyWindowInfo (on-screen only, exclude desktop elements), keep layer 0, gives window ID, pid and order.
   For each regular-activation-policy app, AX gives kAXWindows, title, subrole, minimized. One thread per app via
   std::thread::scope; AXUIElement messaging timeout 0.15 s. Match by private `_AXUIElementGetWindow`.

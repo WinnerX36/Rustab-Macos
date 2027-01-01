@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use dispatch2::DispatchQueue;
@@ -19,11 +19,19 @@ const KEY_SPACE: i64 = 49;
 
 static TAP: AtomicPtr<CFMachPort> = AtomicPtr::new(ptr::null_mut());
 static BLOCKED: AtomicBool = AtomicBool::new(false);
+/// Number of the newest session; changed only under the `STATE` lock.
+static SESSION: AtomicU32 = AtomicU32::new(0);
 // Locked in the tap callback: main only holds it for a plain assignment, so it cannot stall input.
 static STATE: Mutex<State> = Mutex::new(State::new());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Command {
+    /// The chord of `Config::sets[set]` opened a session.
+    Open {
+        set: usize,
+        forward: bool,
+        session: u32,
+    },
     Next,
     Prev,
     Commit,
@@ -45,7 +53,6 @@ pub(crate) enum Command {
 pub(crate) enum Release {
     Switch,
     /// The switcher stays open until commit or cancel.
-    #[allow(dead_code)] // For the Settings wiring.
     Stay,
 }
 
@@ -137,19 +144,16 @@ fn state() -> MutexGuard<'static, State> {
 }
 
 /// Takes effect at once; an open session keeps the shortcut and release action it opened with.
-#[allow(dead_code)] // For the Settings wiring.
 pub(crate) fn set_config(config: Config) {
     state().config = config;
 }
 
 /// Disables opening for the front app. An open session is not affected.
-#[allow(dead_code)] // For the exceptions wiring.
 pub(crate) fn set_blocked(blocked: bool) {
     BLOCKED.store(blocked, Ordering::SeqCst);
 }
 
 /// The next key chord arrives as `Command::Recorded`. An open session is cancelled first.
-#[allow(dead_code)] // For the Settings wiring.
 pub(crate) fn start_recording() {
     let open = {
         let mut state = state();
@@ -161,15 +165,17 @@ pub(crate) fn start_recording() {
     }
 }
 
-#[allow(dead_code)] // For the Settings wiring.
 pub(crate) fn stop_recording() {
     state().recording = false;
 }
 
 /// For a close that main starts, so releasing the modifiers does not commit again.
-#[allow(dead_code)] // For the mouse wiring.
-pub(crate) fn end_session() {
-    state().session = None;
+pub(crate) fn end_session(session: u32) {
+    let mut state = state();
+    // A newer session may already be waiting in the main queue.
+    if SESSION.load(Ordering::SeqCst) == session {
+        state.session = None;
+    }
 }
 
 pub(crate) fn start() {
@@ -293,16 +299,16 @@ fn decide(
     }
     if state.recording {
         let command = if keycode == KEY_ESCAPE {
-            Some(Command::RecordCancel)
+            Command::RecordCancel
         } else {
-            (modifiers != Modifiers::default()).then_some(Command::Recorded(Shortcut {
+            Command::Recorded(Shortcut {
                 hold: modifiers,
                 key,
-            }))
+            })
         };
-        state.recording = command.is_none();
+        state.recording = false;
         state.set_owned(key, true);
-        return outcome(true, command);
+        return outcome(true, Some(command));
     }
     if let Some(set) = state.session {
         // Trigger plus an extra Option or Control is someone else's shortcut.
@@ -324,28 +330,34 @@ fn decide(
         return outcome(false, None);
     }
     // Exact matches first, so one set's Shift shortcut beats another's backward direction.
-    let sets = state.config.sets.into_iter().flatten();
+    let sets = state.config.sets.into_iter().enumerate();
+    let sets = sets.filter_map(|(index, set)| Some((index, set?)));
     let opening = sets
         .clone()
-        .find(|set| set.shortcut.key == key && set.shortcut.hold == modifiers)
-        .map(|set| (set, Command::Next))
+        .find(|(_, set)| set.shortcut.key == key && set.shortcut.hold == modifiers)
+        .map(|found| (found, true))
         .or_else(|| {
             let unshifted = Modifiers {
                 shift: false,
                 ..modifiers
             };
             sets.clone()
-                .find(|set| {
+                .find(|(_, set)| {
                     modifiers.shift && set.shortcut.key == key && set.shortcut.hold == unshifted
                 })
-                .map(|set| (set, Command::Prev))
+                .map(|found| (found, false))
         });
-    let Some((set, command)) = opening else {
+    let Some(((index, set), forward)) = opening else {
         return outcome(false, None);
     };
     state.session = Some(set);
     state.set_owned(key, true);
-    outcome(true, Some(command))
+    let open = Command::Open {
+        set: index,
+        forward,
+        session: 0,
+    };
+    outcome(true, Some(open))
 }
 
 /// What a key means while the switcher is open.
@@ -381,7 +393,12 @@ fn session_command(config: &Config, set: Set, key: u16, modifiers: Modifiers) ->
 
 fn handle(kind: EventKind, keycode: i64, modifiers: Modifiers, autorepeat: bool) -> bool {
     let blocked = BLOCKED.load(Ordering::SeqCst);
-    let outcome = decide(&mut state(), blocked, kind, keycode, modifiers, autorepeat);
+    let mut state = state();
+    let mut outcome = decide(&mut state, blocked, kind, keycode, modifiers, autorepeat);
+    if let Some(Command::Open { session, .. }) = &mut outcome.command {
+        *session = SESSION.fetch_add(1, Ordering::SeqCst) + 1;
+    }
+    drop(state);
     if let Some(command) = outcome.command {
         post(command);
     }
@@ -457,6 +474,14 @@ mod tests {
     };
     const SHIFT_CMD: Modifiers = Modifiers { shift: true, ..CMD };
 
+    const fn open(set: usize, forward: bool) -> Command {
+        Command::Open {
+            set,
+            forward,
+            session: 0,
+        }
+    }
+
     fn owning(mut state: State, key: u16) -> State {
         state.set_owned(key, true);
         state
@@ -506,7 +531,7 @@ mod tests {
             TAB,
             SHIFT_CMD,
             true,
-            Some(Command::Next),
+            Some(open(1, true)),
         );
         assert_eq!(state.session, state.config.sets[1]);
         // Shift is part of this set's hold, so releasing it switches.
@@ -519,7 +544,7 @@ mod tests {
             Some(Command::Commit),
         );
         send(&mut state, KeyUp, TAB, CMD, true, None);
-        send(&mut state, KeyDown, 50, option, true, Some(Command::Next));
+        send(&mut state, KeyDown, 50, option, true, Some(open(8, true)));
         send(&mut state, KeyDown, TAB, option, true, None);
         send(
             &mut state,
@@ -588,7 +613,7 @@ mod tests {
         let mut state = State::new();
         state.config.sets[0] = set(CMD, KEY_TAB, Release::Stay);
         state.config.vim = true;
-        send(&mut state, KeyDown, TAB, CMD, true, Some(Command::Next));
+        send(&mut state, KeyDown, TAB, CMD, true, Some(open(0, true)));
         send(&mut state, KeyUp, TAB, CMD, true, None);
         send(&mut state, FlagsChanged, 0, NONE, false, None);
         send(&mut state, KeyDown, TAB, NONE, true, Some(Command::Next));
@@ -606,7 +631,7 @@ mod tests {
         let blocked = decide(&mut state, true, KeyDown, TAB, CMD, false);
         assert_eq!(blocked, Outcome::default());
         send(&mut state, KeyUp, TAB, CMD, false, None);
-        send(&mut state, KeyDown, TAB, CMD, true, Some(Command::Next));
+        send(&mut state, KeyDown, TAB, CMD, true, Some(open(0, true)));
         let next = decide(&mut state, true, KeyDown, TAB, CMD, false);
         assert_eq!(next.command, Some(Command::Next));
         let release = decide(&mut state, true, FlagsChanged, 0, NONE, false);
@@ -618,7 +643,10 @@ mod tests {
         let mut state = State::new();
         state.recording = true;
         send(&mut state, FlagsChanged, 0, CMD, false, None);
-        send(&mut state, KeyDown, 0, NONE, true, None);
+        let plain = Shortcut { hold: NONE, key: 0 };
+        let recorded = Some(Command::Recorded(plain));
+        send(&mut state, KeyDown, 0, NONE, true, recorded);
+        state.recording = true;
         let chord = Shortcut { hold: CMD, key: 48 };
         send(
             &mut state,
@@ -648,7 +676,7 @@ mod tests {
     #[test]
     fn changes_during_a_session() {
         let mut state = State::new();
-        send(&mut state, KeyDown, TAB, CMD, true, Some(Command::Next));
+        send(&mut state, KeyDown, TAB, CMD, true, Some(open(0, true)));
         state.config.sets = [None; 9];
         send(
             &mut state,
@@ -708,7 +736,7 @@ mod tests {
                 false,
                 State::new(),
                 true,
-                Some(Command::Next),
+                Some(open(0, true)),
                 at(true, true, false),
             ),
             (
@@ -719,7 +747,7 @@ mod tests {
                 false,
                 State::new(),
                 true,
-                Some(Command::Prev),
+                Some(open(0, false)),
                 at(true, true, false),
             ),
             (

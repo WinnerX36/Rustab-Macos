@@ -104,6 +104,25 @@ fn parse(text: &str) -> Vec<(&str, Option<String>)> {
         .collect()
 }
 
+/// Whether the shortcut is off for the front app: a line `bundle.id`, or `bundle.id | fullscreen`
+/// while it is full screen.
+pub(crate) fn blocked(text: &str, bundle_id: &str, full_screen: impl Fn() -> bool) -> bool {
+    parse(text).iter().any(|(id, part)| {
+        *id == bundle_id
+            && part
+                .as_deref()
+                .is_none_or(|part| part == "fullscreen" && full_screen())
+    })
+}
+
+/// The selection once the entries with `keep` false are gone: the same entry, else the next one,
+/// else the last.
+pub(crate) fn selection_after_removal(keep: &[bool], selected: Option<usize>) -> Option<usize> {
+    let left = keep.iter().filter(|&&keep| keep).count();
+    let before = keep.iter().take(selected?).filter(|&&keep| keep).count();
+    left.checked_sub(1).map(|last| before.min(last))
+}
+
 /// `text` with each ID it does not list yet added on its own line.
 pub(crate) fn add_apps(text: &str, ids: &[String]) -> String {
     let mut text = text.to_string();
@@ -475,6 +494,40 @@ mod tests {
         assert!(!other((10.0, 10.0)));
         assert!(other((10.0, -10.0)));
         assert!(!other((5000.0, 10.0)));
+    }
+
+    #[test]
+    fn disabled_apps() {
+        let text = "a.b\n c.d | FullScreen \ne.f | other\ng.h |";
+        for (id, full_screen, expected) in [
+            ("a.b", false, true),
+            ("c.d", false, false),
+            ("c.d", true, true),
+            ("e.f", true, false),
+            ("g.h", true, false),
+            ("x.y", true, false),
+        ] {
+            assert_eq!(blocked(text, id, || full_screen), expected, "{id}");
+        }
+    }
+
+    #[test]
+    fn selection_survives_removal() {
+        let (t, f) = (true, false);
+        for (keep, selected, expected) in [
+            (&[t, f, t][..], Some(1), Some(1)),
+            (&[f, t, t], Some(2), Some(1)),
+            (&[t, t, f], Some(2), Some(1)),
+            (&[t, f, f], Some(0), Some(0)),
+            (&[f], Some(0), None),
+            (&[t], None, None),
+        ] {
+            assert_eq!(
+                selection_after_removal(keep, selected),
+                expected,
+                "{keep:?}"
+            );
+        }
     }
 
     #[test]

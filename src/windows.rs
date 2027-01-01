@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::thread;
+use std::time::Duration;
 
 use objc2_app_kit::{
     NSApplicationActivationOptions, NSApplicationActivationPolicy, NSRunningApplication,
@@ -496,6 +497,134 @@ pub fn focus(window: &Window) -> Result<(), (&'static str, i32)> {
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+#[derive(Clone, Copy)]
+pub enum Action {
+    Close,
+    Minimize,
+    FullScreen,
+}
+
+#[derive(Clone, Copy)]
+pub enum Done {
+    Failed,
+    Gone,
+    Minimized(bool),
+    OtherSpace(bool),
+}
+
+struct Element {
+    window: CFRetained<AXUIElement>,
+    app: CFRetained<AXUIElement>,
+}
+
+// SAFETY: retained CF objects; AX calls may be made from any thread.
+unsafe impl Send for Element {}
+
+/// Runs the action off the main thread and reports through `done`, which a window that never
+/// closes (a save dialog, say) does not call. False without an element for exactly this window.
+pub fn act(window: &Window, action: Action, done: impl FnOnce(Done) + Send + 'static) -> bool {
+    let (Some(element), id) = (&window.element, window.id) else {
+        return false;
+    };
+    let element = Element {
+        window: element.clone(),
+        app: window.app.clone(),
+    };
+    thread::spawn(move || {
+        // The whole struct moves, not its non-Send fields.
+        let element = element;
+        if let Some(result) = perform(&element, id, action) {
+            done(result);
+        }
+    });
+    true
+}
+
+fn perform(element: &Element, id: u32, action: Action) -> Option<Done> {
+    // A timeout leaves the outcome unknown, so it is not a failure.
+    let sent = |error| error == AXError::Success || error == AXError::CannotComplete;
+    let window = &element.window;
+    // Never trust an element that now stands for something else.
+    if window_id(window) != Some(id) {
+        return Some(Done::Failed);
+    }
+    match action {
+        Action::Close => {
+            let button = copy_attribute(window, &CFString::from_static_str("AXCloseButton"))
+                .and_then(|value| value.downcast::<AXUIElement>().ok());
+            let Some(button) = button else {
+                return Some(Done::Failed);
+            };
+            // SAFETY: AXPress is an action on a button element.
+            let error = unsafe { button.perform_action(&CFString::from_static_str("AXPress")) };
+            if !sent(error) {
+                return Some(Done::Failed);
+            }
+            // Ten seconds leaves time to answer a dialog.
+            for _ in 0..50 {
+                thread::sleep(Duration::from_millis(200));
+                if window_gone(&element.app, id) {
+                    return Some(Done::Gone);
+                }
+            }
+            None
+        }
+        Action::Minimize | Action::FullScreen => {
+            let minimize = matches!(action, Action::Minimize);
+            let name = if minimize {
+                "AXMinimized"
+            } else {
+                "AXFullScreen"
+            };
+            let Some(on) = attribute_bool(window, name) else {
+                return Some(Done::Failed);
+            };
+            let attribute = CFString::from_static_str(name);
+            // SAFETY: both attributes take a CFBoolean on a window element.
+            let error = unsafe { window.set_attribute_value(&attribute, CFBoolean::new(!on)) };
+            if !sent(error) {
+                Some(Done::Failed)
+            } else if minimize {
+                attribute_bool(window, name).map(Done::Minimized)
+            } else {
+                // The Space transition is animated.
+                thread::sleep(Duration::from_millis(1500));
+                // SAFETY: returns this process's window server connection.
+                let connection = unsafe { SLSMainConnectionID() };
+                Some(Done::OtherSpace(hidden_space(connection, id)))
+            }
+        }
+    }
+}
+
+/// Only an answer without the window counts; no answer keeps it.
+fn window_gone(app: &AXUIElement, id: u32) -> bool {
+    copy_attribute(app, &CFString::from_static_str("AXWindows"))
+        .and_then(array)
+        .is_some_and(|windows| {
+            !windows.iter().any(|element| {
+                element
+                    .downcast::<AXUIElement>()
+                    .is_ok_and(|element| window_id(&element) == Some(id))
+            })
+        })
+}
+
+/// Whether a window of `pid` on screen is on a full-screen Space. No AX, so it cannot stall.
+pub fn is_full_screen(pid: i32) -> bool {
+    // SAFETY: returns this process's window server connection.
+    let connection = unsafe { SLSMainConnectionID() };
+    let (spaces, current) = managed_spaces(connection);
+    cg_windows(CGWindowListOption::OptionOnScreenOnly)
+        .iter()
+        .filter(|window| window.pid == pid)
+        .any(|window| {
+            spaces_of(connection, window.id)
+                .iter()
+                .any(|id| current.contains(id) && spaces.contains(&(*id, FULL_SCREEN_SPACE)))
+        })
 }
 
 /// None when the app did not answer.

@@ -43,7 +43,7 @@ impl Batch {
     }
 
     /// Hands one result, successful or not, to the main queue.
-    fn finish(self: &Arc<Self>, index: usize, image: Option<Image>) {
+    fn finish(self: &Arc<Self>, id: u32, image: Option<Image>) {
         let batch = self.clone();
         DispatchQueue::main().exec_async(move || {
             autoreleasepool(|_| {
@@ -51,7 +51,7 @@ impl Batch {
                     return;
                 }
                 if let Some(image) = image {
-                    panel::set_thumbnail(index, &image.get());
+                    panel::set_thumbnail(id, &image.get());
                     batch.done.fetch_add(1, Ordering::SeqCst);
                 }
                 if batch.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
@@ -92,14 +92,14 @@ pub(crate) fn start(requests: Vec<Request>, started: Instant) {
                 let Some(content) = content else {
                     let code = error.map_or(0, |error| error.code());
                     crate::log(format!("shareable content error code={code}"));
-                    for &(index, ..) in &requests {
-                        batch.finish(index, None);
+                    for &(id, ..) in &requests {
+                        batch.finish(id, None);
                     }
                     return;
                 };
                 // SAFETY: content is a valid SCShareableContent.
                 let windows = unsafe { content.windows() };
-                for &(index, id, width, height) in &requests {
+                for &(id, width, height) in &requests {
                     // SAFETY: windowID is a plain property of a valid SCWindow.
                     let window = windows
                         .iter()
@@ -120,9 +120,9 @@ pub(crate) fn start(requests: Vec<Request>, started: Instant) {
                                 config.setIgnoreShadowsSingleWindow(true);
                                 (filter, config)
                             };
-                            capture(batch.clone(), index, &filter, &config);
+                            capture(batch.clone(), id, &filter, &config);
                         }
-                        None => batch.finish(index, None),
+                        None => batch.finish(id, None),
                     }
                 }
             });
@@ -136,12 +136,7 @@ pub(crate) fn start(requests: Vec<Request>, started: Instant) {
     }
 }
 
-fn capture(
-    batch: Arc<Batch>,
-    index: usize,
-    filter: &SCContentFilter,
-    config: &SCStreamConfiguration,
-) {
+fn capture(batch: Arc<Batch>, id: u32, filter: &SCContentFilter, config: &SCStreamConfiguration) {
     let handler = RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
         let image = NonNull::new(image).map(|image| {
             // SAFETY: the handler's image is valid here; retaining keeps it past the return.
@@ -152,7 +147,7 @@ fn capture(
             let code = unsafe { error.as_ref() }.map_or(0, |error| error.code());
             crate::log(format!("capture error code={code}"));
         }
-        batch.finish(index, image);
+        batch.finish(id, image);
     });
     // SAFETY: filter and config are valid and the block is copied by the framework.
     unsafe {
