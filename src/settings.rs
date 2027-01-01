@@ -23,7 +23,7 @@ use crate::keys::Shortcut;
 use crate::listing::{
     self, Apps, FullScreen, Hidden, Minimized, Order, Rules, Screens, Spaces, Windowless,
 };
-use crate::panel::{Size, Style, Theme, TitleText, Truncation, rect};
+use crate::panel::{Delay, ShowOn, Size, Style, Theme, TitleText, Truncation, rect};
 
 const STYLE_KEY: &str = "style";
 const SIZE_KEY: &str = "size";
@@ -31,6 +31,8 @@ const THEME_KEY: &str = "theme";
 const TITLE_KEY: &str = "titleText";
 const TRUNCATION_KEY: &str = "truncation";
 const STATUS_KEY: &str = "statusIcons";
+const SHOW_ON_KEY: &str = "showOn";
+const DELAY_KEY: &str = "delay";
 const APPS_KEY: &str = "apps";
 const SPACES_KEY: &str = "spaces";
 const SCREENS_KEY: &str = "screens";
@@ -54,12 +56,24 @@ const TOGGLES: [(&str, &str, bool); 5] = [
     ("ชี้เมาส์เพื่อเลือก", "mouseHover", false),
     ("คลิกเมาส์เพื่อสลับ", "mouseClick", true),
 ];
+/// More checkboxes: (label, key, default), in the order of `Options::load`. The first is on the
+/// display tab, the rest on the look tab.
+const FLAGS: [(&str, &str, bool); 7] = [
+    ("ค่อย ๆ จางเมื่อปิด", "fadeOut", false),
+    ("เลข Space", "spaceNumbers", true),
+    ("ไอคอนเต็มจอ", "fullScreenIcon", true),
+    ("ไอคอนแอปที่ซ่อน", "hiddenIcon", true),
+    ("ไอคอนแอปไม่มีหน้าต่าง", "windowlessIcon", true),
+    ("ป้ายแจ้งเตือนจาก Dock", "appBadges", true),
+    ("ปุ่มบนรายการเมื่อชี้เมาส์", "tileButtons", true),
+];
 /// Popup tags on the keys tab.
 const SET_TAG: usize = 100;
 const GENERAL: &str = "ตามแท็บหน้าต่าง";
 const RECORD_PROMPT: &str = "กดปุ่มที่ต้องการ…";
-/// Popups on the first tab; the rest of `rows` are on the second.
+/// Popups on the first tab, then on the second; the rest of `rows` are on the display tab.
 const LOOK_ROWS: usize = 5;
+const LIST_ROWS: usize = 8;
 
 fn string(key: &str) -> Option<String> {
     NSUserDefaults::standardUserDefaults()
@@ -234,11 +248,43 @@ pub(crate) struct Options {
     pub(crate) title_text: TitleText,
     pub(crate) truncation: Truncation,
     pub(crate) status_icons: bool,
+    pub(crate) show_on: ShowOn,
+    pub(crate) delay: Delay,
+    pub(crate) fade_out: bool,
+    pub(crate) space_numbers: bool,
+    pub(crate) full_screen_icon: bool,
+    pub(crate) hidden_icon: bool,
+    pub(crate) windowless_icon: bool,
+    pub(crate) app_badges: bool,
+    pub(crate) tile_buttons: bool,
 }
 
 impl Options {
+    /// Whether an icon needs the Space query.
+    pub(crate) fn wants_spaces(&self) -> bool {
+        self.status_icons && (self.space_numbers || self.full_screen_icon)
+    }
+
     pub(crate) fn load() -> Options {
+        let [
+            fade_out,
+            space_numbers,
+            full_screen_icon,
+            hidden_icon,
+            windowless_icon,
+            app_badges,
+            tile_buttons,
+        ] = FLAGS.map(|(_, key, default)| flag(key, default));
         Options {
+            show_on: ShowOn::from_name(string(SHOW_ON_KEY).as_deref()),
+            delay: Delay::from_name(string(DELAY_KEY).as_deref()),
+            fade_out,
+            space_numbers,
+            full_screen_icon,
+            hidden_icon,
+            windowless_icon,
+            app_badges,
+            tile_buttons,
             style: Style::from_name(string(STYLE_KEY).as_deref()),
             size: Size::from_name(string(SIZE_KEY).as_deref()),
             theme: Theme::from_name(string(THEME_KEY).as_deref()),
@@ -257,7 +303,7 @@ struct Row {
     current: usize,
 }
 
-fn rows(options: Options, rules: &Rules) -> [Row; 13] {
+fn rows(options: Options, rules: &Rules) -> [Row; 15] {
     macro_rules! row {
         ($label:literal, $key:ident, $kind:ident, $value:expr) => {
             Row {
@@ -282,6 +328,8 @@ fn rows(options: Options, rules: &Rules) -> [Row; 13] {
         row!("เต็มจอ", FULL_SCREEN_KEY, FullScreen, rules.full_screen),
         row!("แอปไม่มีหน้าต่าง", WINDOWLESS_KEY, Windowless, rules.windowless),
         row!("เรียงตาม", ORDER_KEY, Order, rules.order),
+        row!("แสดงที่", SHOW_ON_KEY, ShowOn, options.show_on),
+        row!("หน่วงก่อนแสดง", DELAY_KEY, Delay, options.delay),
     ]
 }
 
@@ -289,6 +337,8 @@ struct Controls {
     window: Retained<NSPanel>,
     popups: Vec<Retained<NSPopUpButton>>,
     status_icons: Retained<NSButton>,
+    /// In the order of `FLAGS`.
+    flags: Vec<Retained<NSButton>>,
     one_per_app: Retained<NSButton>,
     exceptions: Retained<NSTextView>,
     /// Set, release action, apps, Spaces, screens.
@@ -350,6 +400,16 @@ pub(crate) fn set_status_icons(checkbox: &NSButton) {
         checkbox.state() == NSControlStateValueOn,
         &NSString::from_str(STATUS_KEY),
     );
+}
+
+pub(crate) fn set_flag(checkbox: &NSButton) {
+    let index = usize::try_from(checkbox.tag()).ok();
+    if let Some(&(_, key, _)) = index.and_then(|index| FLAGS.get(index)) {
+        NSUserDefaults::standardUserDefaults().setBool_forKey(
+            checkbox.state() == NSControlStateValueOn,
+            &NSString::from_str(key),
+        );
+    }
 }
 
 pub(crate) fn set_one_per_app(checkbox: &NSButton) {
@@ -608,6 +668,9 @@ fn refresh(controls: &Controls) {
         }
     };
     controls.status_icons.setState(state(options.status_icons));
+    for (checkbox, (_, key, default)) in controls.flags.iter().zip(FLAGS) {
+        checkbox.setState(state(flag(key, default)));
+    }
     controls.one_per_app.setState(state(rules.one_per_app));
     // Setting the same text would still move the cursor.
     for (view, text) in [
@@ -866,7 +929,24 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         target,
         mtm,
     );
-    let y = add_popups(&list, top, LOOK_ROWS, rows, &mut popups, target, mtm);
+    let flag_box = |tag: usize, y: f64, view: &NSView| {
+        let (title, ..) = FLAGS[tag];
+        let toggle = checkbox(title, sel!(setFlag:), y, view, target, mtm);
+        toggle.setTag(tag as isize);
+        toggle
+    };
+    let mut look_flags: Vec<_> = (1..FLAGS.len())
+        .map(|tag| flag_box(tag, y - 28.0 - 24.0 * tag as f64, &look))
+        .collect();
+    let y = add_popups(
+        &list,
+        top,
+        LOOK_ROWS,
+        rows.by_ref().take(LIST_ROWS),
+        &mut popups,
+        target,
+        mtm,
+    );
     let one_per_app = checkbox(
         "แสดงแอปละหนึ่งหน้าต่าง",
         sel!(setOnePerApp:),
@@ -979,11 +1059,24 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         mtm,
     );
 
+    let display = add_tab(&tabs, "การแสดง", mtm);
+    let y = add_popups(
+        &display,
+        top,
+        LOOK_ROWS + LIST_ROWS,
+        rows,
+        &mut popups,
+        target,
+        mtm,
+    );
+    let mut flags = vec![flag_box(0, y - 28.0, &display)];
+    flags.append(&mut look_flags);
+
     window.setDelegate(Some(ProtocolObject::from_ref(target)));
     tabs.setDelegate(Some(ProtocolObject::from_ref(target)));
     window.setAutorecalculatesKeyViewLoop(true);
     window.recalculateKeyViewLoop();
-    for (index, first) in [(0, 0), (1, LOOK_ROWS)] {
+    for (index, first) in [(0, 0), (1, LOOK_ROWS), (3, LOOK_ROWS + LIST_ROWS)] {
         tabs.tabViewItemAtIndex(index)
             .setInitialFirstResponder(popups.get(first).map(|popup| -> &NSView { popup }));
     }
@@ -997,6 +1090,7 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         window,
         popups,
         status_icons,
+        flags,
         one_per_app,
         exceptions,
         set_popups,

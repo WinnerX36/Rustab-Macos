@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::thread;
 use std::time::Duration;
@@ -10,8 +11,8 @@ use objc2_app_kit::{
 };
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect,
-    CGSize,
+    CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CFURL, CGPoint,
+    CGRect, CGSize,
 };
 use objc2_core_graphics::{
     CGImage, CGPreflightScreenCaptureAccess, CGRectMakeWithDictionaryRepresentation, CGWindowID,
@@ -68,6 +69,35 @@ const USER_GENERATED: u32 = 0x200;
 /// One pixel per point, and the whole window even when it is covered.
 const CAPTURE_OPTIONS: u32 = 1 << 11 | 1 << 9;
 
+/// The Space number shown on an entry.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum SpaceMark {
+    /// The display has one Space, or the Space is unknown or was not asked for.
+    #[default]
+    None,
+    /// Counted from 1 on its own display, in Mission Control order.
+    Number(usize),
+    /// On more than one Space of a display: shown on all of them.
+    All,
+}
+
+/// `displays` holds each display's Space IDs in order; `ids` are the window's Spaces.
+fn space_mark(ids: &[i64], displays: &[Vec<i64>]) -> SpaceMark {
+    for spaces in displays {
+        let mut found = spaces.iter().enumerate().filter(|(_, id)| ids.contains(id));
+        if let Some((at, _)) = found.next() {
+            return if spaces.len() < 2 {
+                SpaceMark::None
+            } else if found.next().is_some() {
+                SpaceMark::All
+            } else {
+                SpaceMark::Number(at + 1)
+            };
+        }
+    }
+    SpaceMark::None
+}
+
 /// What is known about one list entry, as plain data.
 #[derive(Clone, Default)]
 pub struct Info {
@@ -86,6 +116,10 @@ pub struct Info {
     /// On no Space that is showing. The three below are only set when Spaces were asked for.
     pub away: bool,
     pub full_screen: bool,
+    pub space_mark: SpaceMark,
+    /// The app is hidden and the hidden icon is wanted. Apart from `hidden`, which changes
+    /// what focusing does.
+    pub hidden_mark: bool,
     /// Position in Mission Control order.
     pub space: usize,
     /// CoreGraphics coordinates (top-left origin).
@@ -266,7 +300,7 @@ pub fn list(needs: Needs) -> Vec<Window> {
         }
     }
 
-    let (spaces, current) = if needs.spaces {
+    let spaces = if needs.spaces {
         managed_spaces(connection)
     } else {
         Default::default()
@@ -282,30 +316,45 @@ pub fn list(needs: Needs) -> Vec<Window> {
         }
         if needs.spaces && info.id != 0 {
             let ids = spaces_of(connection, info.id);
-            let place = |id| spaces.iter().position(|&(other, _)| other == id);
-            info.space = ids
-                .iter()
-                .filter_map(|&id| place(id))
-                .min()
-                .unwrap_or(usize::MAX);
-            info.full_screen = !ids.is_empty()
-                && ids
-                    .iter()
-                    .all(|&id| place(id).is_some_and(|at| spaces[at].1 == FULL_SCREEN_SPACE));
+            place_on_spaces(info, &ids, &spaces);
             info.away = info.other_space
                 || ((info.minimized || info.hidden)
                     && !ids.is_empty()
-                    && !ids.iter().any(|id| current.contains(id)));
+                    && !ids.iter().any(|id| spaces.current.contains(id)));
         }
     }
     windows
+}
+
+fn place_on_spaces(info: &mut Info, ids: &[i64], spaces: &Managed) {
+    let place = |id| spaces.all.iter().position(|&(other, _)| other == id);
+    info.space = ids
+        .iter()
+        .filter_map(|&id| place(id))
+        .min()
+        .unwrap_or(usize::MAX);
+    info.full_screen = !ids.is_empty()
+        && ids
+            .iter()
+            .all(|&id| place(id).is_some_and(|at| spaces.all[at].1 == FULL_SCREEN_SPACE));
+    info.space_mark = space_mark(ids, &spaces.displays);
+}
+
+/// Reads the Space data of one window again, after full screen moved it.
+pub fn refresh_spaces(info: &mut Info) {
+    // SAFETY: returns this process's window server connection.
+    let connection = unsafe { SLSMainConnectionID() };
+    if info.id != 0 {
+        let ids = spaces_of(connection, info.id);
+        place_on_spaces(info, &ids, &managed_spaces(connection));
+    }
 }
 
 fn running(pid: i32) -> Option<objc2::rc::Retained<NSRunningApplication>> {
     NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
 }
 
-fn is_hidden(pid: i32) -> bool {
+pub fn is_hidden(pid: i32) -> bool {
     running(pid).is_some_and(|app| app.isHidden())
 }
 
@@ -345,12 +394,21 @@ fn array(value: CFRetained<CFType>) -> Option<CFRetained<CFArray<CFType>>> {
     Some(unsafe { CFRetained::cast_unchecked::<CFArray<CFType>>(array) })
 }
 
-/// Every Space as (ID, type) in Mission Control order, and the IDs showing now.
-fn managed_spaces(connection: i32) -> (Vec<(i64, i64)>, Vec<i64>) {
-    let (mut all, mut current) = (Vec::new(), Vec::new());
+#[derive(Default)]
+struct Managed {
+    /// Every Space as (ID, type) in Mission Control order.
+    all: Vec<(i64, i64)>,
+    /// The IDs showing now.
+    current: Vec<i64>,
+    /// Each display's Space IDs in order.
+    displays: Vec<Vec<i64>>,
+}
+
+fn managed_spaces(connection: i32) -> Managed {
+    let mut found = Managed::default();
     // SAFETY: connection is this process's window server connection.
     let Some(displays) = NonNull::new(unsafe { SLSCopyManagedDisplaySpaces(connection) }) else {
-        return (all, current);
+        return found;
     };
     // SAFETY: Copy rule; a non-null result is a +1 retained array.
     let displays = unsafe { CFRetained::from_raw(displays) };
@@ -362,7 +420,7 @@ fn managed_spaces(connection: i32) -> (Vec<(i64, i64)>, Vec<i64>) {
             .and_then(dictionary)
             .and_then(|space| number(&space, "id64"))
         {
-            current.push(id);
+            found.current.push(id);
         }
         let Some(spaces) = display
             .get(&CFString::from_static_str("Spaces"))
@@ -370,13 +428,16 @@ fn managed_spaces(connection: i32) -> (Vec<(i64, i64)>, Vec<i64>) {
         else {
             continue;
         };
+        let mut on_display = Vec::new();
         for space in spaces.iter().filter_map(dictionary) {
             if let Some(id) = number(&space, "id64") {
-                all.push((id, number(&space, "type").unwrap_or(0)));
+                found.all.push((id, number(&space, "type").unwrap_or(0)));
+                on_display.push(id);
             }
         }
+        found.displays.push(on_display);
     }
-    (all, current)
+    found
 }
 
 /// Whether CoreGraphics shows a window of `pid`: on screen, or on a Space that is not showing.
@@ -400,6 +461,49 @@ fn hidden_space(connection: i32, id: u32) -> bool {
         unsafe { SLSCopySpacesForWindows(connection, SPACES_NOT_SHOWING, ids.as_opaque()) };
     // SAFETY: Copy rule; a non-null result is a +1 retained array.
     NonNull::new(spaces).is_some_and(|spaces| !unsafe { CFRetained::from_raw(spaces) }.is_empty())
+}
+
+/// The Dock's badge text for each of `paths` (app bundles). Blocks on AX: not for the main
+/// thread. The text is private: never log it.
+pub fn dock_badges(dock: i32, paths: &[(i32, PathBuf)]) -> Vec<(i32, String)> {
+    let children = |element: &AXUIElement| -> Vec<CFRetained<AXUIElement>> {
+        copy_attribute(element, &CFString::from_static_str("AXChildren"))
+            .and_then(array)
+            .map(|children| {
+                children
+                    .iter()
+                    .filter_map(|child| child.downcast::<AXUIElement>().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    // SAFETY: dock is the pid of the running Dock.
+    let dock = unsafe { AXUIElement::new_application(dock) };
+    let mut found = Vec::new();
+    for list in children(&dock) {
+        if attribute_string(&list, "AXRole").as_deref() != Some("AXList") {
+            continue;
+        }
+        for item in children(&list) {
+            if attribute_string(&item, "AXSubrole").as_deref() != Some("AXApplicationDockItem") {
+                continue;
+            }
+            let path = copy_attribute(&item, &CFString::from_static_str("AXURL"))
+                .and_then(|value| value.downcast::<CFURL>().ok())
+                .and_then(|url| url.to_file_path());
+            let Some(path) = path else {
+                continue;
+            };
+            let mut same = paths.iter().filter(|(_, other)| *other == path).peekable();
+            if same.peek().is_none() {
+                continue;
+            }
+            if let Some(text) = attribute_string(&item, "AXStatusLabel") {
+                found.extend(same.map(|&(pid, _)| (pid, text.clone())));
+            }
+        }
+    }
+    found
 }
 
 /// A picture of a window on any Space, for when ScreenCaptureKit cannot give one.
@@ -647,14 +751,14 @@ fn window_gone(app: &AXUIElement, id: u32) -> bool {
 pub fn is_full_screen(pid: i32) -> bool {
     // SAFETY: returns this process's window server connection.
     let connection = unsafe { SLSMainConnectionID() };
-    let (spaces, current) = managed_spaces(connection);
+    let spaces = managed_spaces(connection);
     cg_windows(CGWindowListOption::OptionOnScreenOnly)
         .iter()
         .filter(|window| window.pid == pid)
         .any(|window| {
-            spaces_of(connection, window.id)
-                .iter()
-                .any(|id| current.contains(id) && spaces.contains(&(*id, FULL_SCREEN_SPACE)))
+            spaces_of(connection, window.id).iter().any(|id| {
+                spaces.current.contains(id) && spaces.all.contains(&(*id, FULL_SCREEN_SPACE))
+            })
         })
 }
 
@@ -941,6 +1045,19 @@ mod tests {
         assert!(check(&[cg(5, "t")], &[], true, true));
         assert!(!check(&[cg(5, "")], &[], true, true));
         assert!(check(&[cg(5, "")], &[], false, true));
+    }
+
+    #[test]
+    fn space_numbers_count_per_display() {
+        let displays = vec![vec![10, 11, 12], vec![20, 21], vec![30]];
+        let mark = |ids: &[i64]| space_mark(ids, &displays);
+        assert_eq!(mark(&[12]), SpaceMark::Number(3));
+        assert_eq!(mark(&[20]), SpaceMark::Number(1));
+        // The only Space of its display, and unknown Spaces.
+        assert_eq!(mark(&[30]), SpaceMark::None);
+        assert_eq!(mark(&[99]), SpaceMark::None);
+        assert_eq!(mark(&[]), SpaceMark::None);
+        assert_eq!(mark(&[10, 11, 12]), SpaceMark::All);
     }
 
     #[test]

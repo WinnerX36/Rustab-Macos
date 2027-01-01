@@ -15,7 +15,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use block2::RcBlock;
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQueue, DispatchTime};
 use hotkey::Command as HotkeyCommand;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
@@ -163,6 +163,11 @@ define_class!(
         #[unsafe(method(setOnePerApp:))]
         fn set_one_per_app(&self, sender: &NSButton) {
             settings::set_one_per_app(sender);
+        }
+
+        #[unsafe(method(setFlag:))]
+        fn set_flag(&self, sender: &NSButton) {
+            settings::set_flag(sender);
         }
 
         #[unsafe(method(addApps:))]
@@ -525,19 +530,19 @@ fn prompt_trust() -> bool {
     unsafe { AXIsProcessTrustedWithOptions(Some(options.as_opaque())) }
 }
 
-fn mark_other_screens(list: &mut [Window]) {
+fn mark_other_screens(list: &mut [Window], target: &NSScreen) {
     let mtm = MainThreadMarker::new().expect("main thread");
     let frame = |screen: &NSScreen| {
         let f = screen.frame();
         (f.origin.x, f.origin.y, f.size.width, f.size.height)
     };
     let screens: Vec<_> = NSScreen::screens(mtm).iter().map(|s| frame(&s)).collect();
-    let (Some(primary), Some(target)) = (screens.first(), panel::target_screen(mtm)) else {
+    let Some(primary) = screens.first() else {
         return;
     };
     for window in list {
         window.info.other_screen = window.info.center.is_some_and(|center| {
-            listing::on_other_screen(center, primary.3, &screens, frame(&target))
+            listing::on_other_screen(center, primary.3, &screens, frame(target))
         });
     }
 }
@@ -636,7 +641,10 @@ fn with_switcher<T>(action: impl FnOnce(&mut Switcher) -> T) -> Option<T> {
 fn close() -> Option<Switcher> {
     let switcher = SWITCHER.take();
     capture::cancel();
-    panel::hide();
+    // Not without a switcher: that would cut a fade short.
+    if switcher.is_some() {
+        panel::close(Options::load().fade_out);
+    }
     if let Some(switcher) = &switcher {
         for monitor in &switcher.monitors {
             // SAFETY: each monitor was installed at open and is removed once.
@@ -829,10 +837,18 @@ fn acted(session: u32, id: u32, done: windows::Done) {
             }
             change(|w| w.id == id, |w| w.minimized = on);
         }
-        windows::Done::Spaces => change(
-            |w| w.id != 0 && !w.minimized && !w.hidden,
-            |w| w.other_space = windows::on_other_space(w.id),
-        ),
+        windows::Done::Spaces => {
+            let spaces = Options::load().wants_spaces();
+            change(
+                |w| w.id != 0 && !w.minimized && !w.hidden,
+                |w| {
+                    w.other_space = windows::on_other_space(w.id);
+                    if spaces {
+                        windows::refresh_spaces(w);
+                    }
+                },
+            );
+        }
     }
 }
 
@@ -905,7 +921,14 @@ fn toggle_hidden() {
         return unavailable();
     }
     let pid = app.processIdentifier();
-    change(|w| w.pid == pid, |w| w.hidden = !hidden);
+    let mark = !hidden && Options::load().hidden_icon;
+    change(
+        |w| w.pid == pid,
+        |w| {
+            w.hidden = !hidden;
+            w.hidden_mark = mark;
+        },
+    );
     with_switcher(|switcher| switcher.dismissed = !hidden);
 }
 
@@ -914,7 +937,10 @@ fn open(set: usize, forward: bool, session: u32) {
     close();
 
     let rules = settings::rules_for(set);
-    let mut list = windows::list(rules.needs());
+    let options = Options::load();
+    let mut needs = rules.needs();
+    needs.spaces |= options.wants_spaces();
+    let mut list = windows::list(needs);
     let other = list.iter().filter(|window| window.other_space).count();
     log(format!(
         "list count={} other_space={other} elapsed_ms={:.2}",
@@ -934,8 +960,12 @@ fn open(set: usize, forward: bool, session: u32) {
     if first_is_frontmost {
         remember(list[0].id);
     }
-    if rules.screens == listing::Screens::Current {
-        mark_other_screens(&mut list);
+    let mtm = MainThreadMarker::new().expect("main thread");
+    let screen = panel::target_screen(mtm, options.show_on);
+    if rules.screens == listing::Screens::Current
+        && let Some(screen) = &screen
+    {
+        mark_other_screens(&mut list, screen);
     }
     let infos: Vec<&windows::Info> = list.iter().map(|window| &window.info).collect();
     let recent = RECENT.take();
@@ -943,22 +973,22 @@ fn open(set: usize, forward: bool, session: u32) {
         listing::arrange(&infos, &rules, active, first_is_frontmost, &recent, forward);
     RECENT.set(recent);
     let mut entries: Vec<Option<Window>> = list.into_iter().map(Some).collect();
-    let list: Vec<Window> = shown
+    let mut list: Vec<Window> = shown
         .into_iter()
         .filter_map(|i| entries[i].take())
         .collect();
-    let requests = (!list.is_empty())
-        .then(|| panel::show(&list, selected, Options::load()))
-        .flatten();
-    // Nothing on screen: the tap must not go on swallowing keys.
-    let Some(requests) = requests else {
+    if options.status_icons && options.hidden_icon {
+        for window in &mut list {
+            window.info.hidden_mark = windows::is_hidden(window.pid);
+        }
+    }
+    // A panel still fading from the last session goes now, also when nothing is listed.
+    panel::hide();
+    // Nothing to show: the tap must not go on swallowing keys.
+    let Some(screen) = screen.filter(|_| !list.is_empty()) else {
         return hotkey::end_session(session);
     };
-    log(format!(
-        "panel shown elapsed_ms={:.2}",
-        started.elapsed().as_secs_f64() * 1000.0
-    ));
-    capture::start(requests, started);
+    let requests = panel::prepare(&list, selected, options, &screen);
     let (hover, click) = settings::mouse();
     SWITCHER.set(Some(Switcher {
         windows: list,
@@ -970,6 +1000,82 @@ fn open(set: usize, forward: bool, session: u32) {
         click,
         pressed: None,
         dismissed: false,
-        monitors: watch_outside_clicks(),
+        monitors: Vec::new(),
     }));
+    let delay = options.delay.duration();
+    let later = DispatchTime::try_from(delay)
+        .ok()
+        .filter(|_| !delay.is_zero())
+        .is_some_and(|when| {
+            let show = move || autoreleasepool(|_| reveal(session, started, options.app_badges));
+            DispatchQueue::main().after(when, show).is_ok()
+        });
+    if !later {
+        reveal(session, started, options.app_badges);
+    }
+    capture::start(requests, started);
+}
+
+/// Makes the panel of `session` visible, if that session is still open.
+fn reveal(session: u32, started: Instant, badges: bool) {
+    let shown = with_switcher(|switcher| {
+        if switcher.session != session {
+            return false;
+        }
+        panel::reveal();
+        // Movement while nothing was visible is not hovering.
+        switcher.opened_at = NSEvent::mouseLocation();
+        switcher.monitors = watch_outside_clicks();
+        true
+    });
+    if shown != Some(true) {
+        return;
+    }
+    log(format!(
+        "panel shown elapsed_ms={:.2}",
+        started.elapsed().as_secs_f64() * 1000.0
+    ));
+    if badges {
+        read_badges(session);
+    }
+}
+
+/// Reads the Dock's badges off the main thread and adds them if the session is still open.
+fn read_badges(session: u32) {
+    let dock = NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(
+        "com.apple.dock",
+    ))
+    .firstObject();
+    let Some(dock) = dock.map(|dock| dock.processIdentifier()) else {
+        return;
+    };
+    let paths = with_switcher(|switcher| {
+        let mut paths: Vec<(i32, PathBuf)> = Vec::new();
+        for window in &switcher.windows {
+            let pid = window.pid;
+            if paths.iter().any(|&(other, _)| other == pid) {
+                continue;
+            }
+            let path = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+                .and_then(|app| app.bundleURL())
+                .and_then(|url| url.path());
+            paths.extend(path.map(|path| (pid, PathBuf::from(path.to_string()))));
+        }
+        paths
+    });
+    let Some(paths) = paths else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let badges = autoreleasepool(|_| windows::dock_badges(dock, &paths));
+        DispatchQueue::main().exec_async(move || {
+            autoreleasepool(|_| {
+                with_switcher(|switcher| {
+                    if switcher.session == session {
+                        panel::set_badges(&badges);
+                    }
+                });
+            });
+        });
+    });
 }

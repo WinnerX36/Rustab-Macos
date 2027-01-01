@@ -1,4 +1,7 @@
 use std::cell::Cell;
+use std::time::{Duration, Instant};
+
+use dispatch2::{DispatchQueue, DispatchTime};
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -15,10 +18,13 @@ use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString};
 
 use crate::settings::Options;
-use crate::windows::Window;
+use crate::windows::{Info, SpaceMark, Window};
 
 const GAP: f64 = 12.0;
 const HEADER_GAP: f64 = 8.0;
+/// Between status icons.
+const ICON_GAP: f64 = 4.0;
+const FADE: f64 = 0.15;
 
 define_class!(
     // SAFETY: NSVisualEffectView may be subclassed and Effect has no Drop.
@@ -107,7 +113,27 @@ choice!(Size, Medium,
     Small = "small", "เล็ก";
     Medium = "medium", "กลาง";
     Large = "large", "ใหญ่";
+    Auto = "auto", "อัตโนมัติ";
 );
+choice!(ShowOn, Active,
+    Active = "active", "จอที่ใช้อยู่";
+    Pointer = "pointer", "จอที่มีเมาส์";
+    MenuBar = "menubar", "จอที่มีแถบเมนู";
+);
+choice!(Delay, Zero,
+    Zero = "0", "ไม่หน่วง";
+    Ms100 = "100", "100 ms";
+    Ms200 = "200", "200 ms";
+    Ms300 = "300", "300 ms";
+    Ms500 = "500", "500 ms";
+);
+
+impl Delay {
+    /// The stored value is the number of milliseconds.
+    pub(crate) fn duration(self) -> Duration {
+        Duration::from_millis(self.name().parse().unwrap_or(0))
+    }
+}
 choice!(Theme, ByStyle,
     ByStyle = "style", "ตามแบบ";
     System = "system", "ตามระบบ";
@@ -183,7 +209,8 @@ impl Metrics {
     fn new(style: Style, size: Size) -> Metrics {
         let scale = match size {
             Size::Small => 0.8,
-            Size::Medium => 1.0,
+            // Auto is resolved to a real size before this.
+            Size::Medium | Size::Auto => 1.0,
             Size::Large => 1.25,
         };
         let s = |points: f64| (points * scale).round();
@@ -239,6 +266,104 @@ impl Metrics {
                 ..base
             },
         }
+    }
+}
+
+/// The largest size at which every entry is on one page at its full picture size, else small.
+fn auto_size(style: Style, sizes: &[(f64, f64)], max: (f64, f64)) -> Size {
+    let fits = |&size: &Size| {
+        let m = Metrics::new(style, size);
+        match style {
+            // The width does not change how many rows fit.
+            Style::Titles => {
+                title_layout(sizes.len(), 0.0, max, None, &m).tiles.len() == sizes.len()
+            }
+            _ => {
+                let layout = layout(sizes, max, None, &m);
+                layout.tiles.len() == sizes.len() && layout.thumb_height == m.image
+            }
+        }
+    };
+    [Size::Large, Size::Medium]
+        .into_iter()
+        .find(fits)
+        .unwrap_or(Size::Small)
+}
+
+/// Status icons, most important first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Icon {
+    Minimized,
+    Hidden,
+    FullScreen,
+    Windowless,
+    Space(usize),
+    AllSpaces,
+}
+
+impl Icon {
+    /// SF Symbol and accessibility description. `filled` is for icons over a picture.
+    fn symbol(self, filled: bool) -> (String, String) {
+        let (name, spoken) = match self {
+            Icon::Minimized => ("minus.circle".into(), "minimized".into()),
+            Icon::Hidden => ("eye.slash".into(), "hidden".into()),
+            Icon::FullScreen => (
+                "arrow.up.left.and.arrow.down.right.circle".into(),
+                "full screen".into(),
+            ),
+            Icon::Windowless => ("questionmark.circle".into(), "no window".into()),
+            Icon::Space(number) => (format!("{number}.circle"), format!("Space {number}")),
+            Icon::AllSpaces => ("star.circle".into(), "all Spaces".into()),
+        };
+        let name: String = name;
+        (if filled { name + ".fill" } else { name }, spoken)
+    }
+}
+
+fn icons_of(window: &Info, options: Options) -> Vec<Icon> {
+    if !options.status_icons {
+        return Vec::new();
+    }
+    let space = match window.space_mark {
+        SpaceMark::Number(number) => Some(Icon::Space(number)),
+        SpaceMark::All => Some(Icon::AllSpaces),
+        SpaceMark::None => None,
+    };
+    [
+        window.minimized.then_some(Icon::Minimized),
+        (window.hidden_mark && options.hidden_icon).then_some(Icon::Hidden),
+        (window.full_screen && options.full_screen_icon).then_some(Icon::FullScreen),
+        (window.id == 0 && options.windowless_icon).then_some(Icon::Windowless),
+        space.filter(|_| options.space_numbers),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// How far left of the row's right end each icon starts. Icons that do not fit in `room` are
+/// dropped from the end of the list, the least important.
+fn icon_offsets(count: usize, room: f64, side: f64) -> Vec<f64> {
+    (0..count)
+        .map(|at| side + at as f64 * (side + ICON_GAP))
+        .take_while(|&offset| offset <= room)
+        .collect()
+}
+
+/// The badge as drawn: at most three characters. None for an empty one.
+fn badge_text(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        None
+    } else if text.chars().count() <= 3 {
+        Some(text.into())
+    } else if text
+        .chars()
+        .all(|c| c.is_ascii_digit() || ",.+ ".contains(c))
+    {
+        Some("99+".into())
+    } else {
+        Some(text.chars().take(3).collect())
     }
 }
 
@@ -464,11 +589,14 @@ fn contains(frame: NSRect, point: NSPoint) -> bool {
 
 struct Item {
     id: u32,
+    pid: i32,
+    /// The Dock's badge, already shortened.
+    badge: Option<String>,
     title: String,
     /// Spoken after the title.
     state: &'static str,
-    /// Draw the minimized badge.
-    badge: bool,
+    /// Status icons to draw, most important first.
+    icons: Vec<Icon>,
     size: (f64, f64),
     icon: Option<Retained<NSImage>>,
     thumbnail: Option<Retained<NSImage>>,
@@ -491,6 +619,7 @@ struct Ui {
     thumb_height: f64,
     style: Style,
     metrics: Metrics,
+    tile_buttons: bool,
     truncation: Truncation,
     dark: bool,
     /// Selected window's name under the App Icons grid.
@@ -528,6 +657,8 @@ pub(crate) type Request = (u32, usize, usize);
 fn item(window: &Window, options: Options) -> Item {
     Item {
         id: window.id,
+        pid: window.pid,
+        badge: None,
         title: title_text(&window.app_name, &window.title, options.title_text),
         state: if window.id == 0 {
             ", no window"
@@ -538,7 +669,7 @@ fn item(window: &Window, options: Options) -> Item {
         } else {
             ""
         },
-        badge: window.minimized && options.status_icons,
+        icons: icons_of(window, options),
         size: window.size,
         icon: NSRunningApplication::runningApplicationWithProcessIdentifier(window.pid)
             .and_then(|app| app.icon()),
@@ -555,6 +686,11 @@ pub(crate) fn update_list(windows: &[Window], selected: Option<usize>, options: 
             .iter()
             .map(|window| {
                 let mut item = item(window, options);
+                // By pid: every entry without a window has ID 0.
+                item.badge = old
+                    .iter()
+                    .find(|old| old.pid == item.pid)
+                    .and_then(|old| old.badge.clone());
                 item.thumbnail = old
                     .iter_mut()
                     .find(|old| old.id == item.id)
@@ -606,7 +742,10 @@ pub(crate) fn hover(point: Option<NSPoint>) {
 }
 
 fn show_buttons(ui: &mut Ui, point: Option<NSPoint>) {
-    let offset = point.and_then(|point| offset_at(ui, point));
+    // Without buttons drawn, `button_at` finds none either.
+    let offset = point
+        .filter(|_| ui.tile_buttons)
+        .and_then(|point| offset_at(ui, point));
     if offset == ui.buttons.as_ref().map(|buttons| buttons.0) {
         return;
     }
@@ -659,18 +798,18 @@ pub(crate) fn is_panel(window: &NSWindow) -> bool {
     own
 }
 
-/// Shows the panel with icons and returns the thumbnails it wants; None without a screen.
-pub(crate) fn show(
+/// Builds the panel without showing it and returns the thumbnails it wants.
+pub(crate) fn prepare(
     windows: &[Window],
     selected: Option<usize>,
     options: Options,
-) -> Option<Vec<Request>> {
+    screen: &NSScreen,
+) -> Vec<Request> {
+    // Also ends a fade that is still running.
+    hide();
     let mtm = MainThreadMarker::new().expect("main thread");
     let mut ui = UI.take().unwrap_or_else(|| Box::new(create(mtm)));
-    let Some((screen, scale)) = screen(mtm) else {
-        UI.set(Some(ui));
-        return None;
-    };
+    let (screen, scale) = (screen.visibleFrame(), screen.backingScaleFactor());
     ui.screen = screen;
     ui.max = (screen.size.width * 0.9, screen.size.height * 0.85);
     ui.selected = selected;
@@ -678,7 +817,18 @@ pub(crate) fn show(
     ui.items = windows.iter().map(|window| item(window, options)).collect();
     let style = options.style;
     ui.style = style;
-    ui.metrics = Metrics::new(style, options.size);
+    let size = match options.size {
+        Size::Auto => {
+            let sizes: Vec<_> = match style {
+                Style::AppIcons => vec![(1.0, 1.0); windows.len()],
+                _ => windows.iter().map(|window| window.size).collect(),
+            };
+            auto_size(style, &sizes, ui.max)
+        }
+        size => size,
+    };
+    ui.metrics = Metrics::new(style, size);
+    ui.tile_buttons = options.tile_buttons;
     ui.truncation = options.truncation;
     ui.dark = apply_theme(
         &ui.panel,
@@ -692,7 +842,6 @@ pub(crate) fn show(
         0.0
     };
     rebuild(&mut ui, mtm);
-    ui.panel.orderFrontRegardless();
     let requests = windows
         .iter()
         .filter(|_| style == Style::Thumbnails)
@@ -705,7 +854,26 @@ pub(crate) fn show(
         })
         .collect();
     UI.set(Some(ui));
-    Some(requests)
+    requests
+}
+
+pub(crate) fn reveal() {
+    with_ui(|ui| ui.panel.orderFrontRegardless());
+}
+
+/// Adds the Dock badges, (pid, text), to the open panel.
+pub(crate) fn set_badges(badges: &[(i32, String)]) {
+    with_ui(|ui| {
+        let mut any = false;
+        for item in &mut ui.items {
+            let found = badges.iter().find(|(pid, _)| *pid == item.pid);
+            item.badge = found.and_then(|(_, text)| badge_text(text));
+            any |= item.badge.is_some();
+        }
+        if any {
+            rebuild(ui, MainThreadMarker::new().expect("main thread"));
+        }
+    });
 }
 
 pub(crate) fn update(selected: Option<usize>) {
@@ -752,10 +920,51 @@ pub(crate) fn set_thumbnail(id: u32, image: &CGImage) {
     });
 }
 
+thread_local! {
+    /// Changes when a fade starts and when the panel is torn down; an older fade stops.
+    static FADING: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Hides the panel, at once or by fading it out. While fading it ignores the mouse.
+pub(crate) fn close(fade: bool) {
+    let mut fading = false;
+    with_ui(|ui| {
+        fading = fade && ui.panel.isVisible();
+        if fading {
+            ui.panel.setIgnoresMouseEvents(true);
+        }
+    });
+    if !fading {
+        return hide();
+    }
+    FADING.set(FADING.get() + 1);
+    fade_step(FADING.get(), Instant::now());
+}
+
+fn fade_step(fade: u64, started: Instant) {
+    if FADING.get() != fade {
+        return;
+    }
+    let left = 1.0 - started.elapsed().as_secs_f64() / FADE;
+    if left <= 0.0 {
+        return hide();
+    }
+    with_ui(|ui| ui.panel.setAlphaValue(left));
+    let next = DispatchTime::try_from(Duration::from_millis(16));
+    let step = move || objc2::rc::autoreleasepool(|_| fade_step(fade, started));
+    if next.is_ok_and(|next| DispatchQueue::main().after(next, step).is_ok()) {
+        return;
+    }
+    hide();
+}
+
 /// Hides the panel and releases all tiles and images.
 pub(crate) fn hide() {
+    FADING.set(FADING.get() + 1);
     with_ui(|ui| {
         ui.panel.orderOut(None);
+        ui.panel.setAlphaValue(1.0);
+        ui.panel.setIgnoresMouseEvents(false);
         ui.buttons = None;
         for tile in ui.tiles.drain(..) {
             tile.view.removeFromSuperview();
@@ -861,6 +1070,7 @@ fn create(mtm: MainThreadMarker) -> Ui {
         thumb_height: 0.0,
         style: Style::Thumbnails,
         metrics: Metrics::new(Style::Thumbnails, Size::Medium),
+        tile_buttons: true,
         truncation: Truncation::End,
         dark: false,
         name: None,
@@ -900,8 +1110,12 @@ fn apply_theme(
     dark
 }
 
-/// The screen the switcher opens on: the one under the pointer, else the main screen.
-pub(crate) fn target_screen(mtm: MainThreadMarker) -> Option<Retained<NSScreen>> {
+/// The screen the switcher opens on. `Active` and `Pointer` are the one under the pointer, else
+/// the main screen.
+pub(crate) fn target_screen(mtm: MainThreadMarker, show_on: ShowOn) -> Option<Retained<NSScreen>> {
+    if show_on == ShowOn::MenuBar {
+        return NSScreen::screens(mtm).firstObject();
+    }
     let point = NSEvent::mouseLocation();
     NSScreen::screens(mtm)
         .to_vec()
@@ -914,11 +1128,6 @@ pub(crate) fn target_screen(mtm: MainThreadMarker) -> Option<Retained<NSScreen>>
                 && point.y < frame.origin.y + frame.size.height
         })
         .or_else(|| NSScreen::mainScreen(mtm))
-}
-
-/// Visible frame and backing scale of that screen.
-fn screen(mtm: MainThreadMarker) -> Option<(NSRect, f64)> {
-    target_screen(mtm).map(|screen| (screen.visibleFrame(), screen.backingScaleFactor()))
 }
 
 fn current_layout(ui: &Ui) -> Layout {
@@ -1046,9 +1255,13 @@ fn title_label(title: &str, ui: &Ui, mtm: MainThreadMarker) -> Retained<NSTextFi
     label
 }
 
-/// Room the minimized badge takes at the end of a header or row.
-fn badge_width(item: &Item, m: &Metrics) -> f64 {
-    if item.badge { m.badge + 6.0 } else { 0.0 }
+/// Room `count` status icons take at the end of a header or row.
+fn icons_width(count: usize, m: &Metrics) -> f64 {
+    if count == 0 {
+        0.0
+    } else {
+        count as f64 * (m.badge + ICON_GAP) - ICON_GAP + 6.0
+    }
 }
 
 /// Width of the longest title row, measured with one label.
@@ -1061,7 +1274,7 @@ fn title_widest(ui: &Ui, mtm: MainThreadMarker) -> f64 {
             label.setStringValue(&NSString::from_str(&item.title));
             label.sizeToFit();
             let text = label.frame().size.width;
-            2.0 * m.tile_padding + m.icon + m.icon_gap + text + badge_width(item, m)
+            2.0 * m.tile_padding + m.icon + m.icon_gap + text + icons_width(item.icons.len(), m)
         })
         .fold(0.0, f64::max)
         .ceil()
@@ -1079,6 +1292,14 @@ fn create_tile(mtm: MainThreadMarker, ui: &Ui, item: &Item, frame: NSRect) -> Ti
         padding + thumb_height + HEADER_GAP
     };
 
+    // How far each status icon starts from the right end; some of the title is always kept.
+    let room = if style == Style::AppIcons {
+        frame.size.width - 8.0
+    } else {
+        frame.size.width - 2.0 * padding - m.icon - m.icon_gap - 2.0 * m.font - 6.0
+    };
+    let offsets = icon_offsets(item.icons.len(), room, m.badge);
+
     // App Icons tiles are only the large picture.
     if style != Style::AppIcons {
         let icon = image_view(
@@ -1094,7 +1315,7 @@ fn create_tile(mtm: MainThreadMarker, ui: &Ui, item: &Item, frame: NSRect) -> Ti
         } else {
             m.text_height
         };
-        let used = 2.0 * padding + m.icon + m.icon_gap + badge_width(item, m);
+        let used = 2.0 * padding + m.icon + m.icon_gap + icons_width(offsets.len(), m);
         label.setFrame(rect(
             padding + m.icon + m.icon_gap,
             header_y + (m.icon - title_height) / 2.0,
@@ -1120,29 +1341,88 @@ fn create_tile(mtm: MainThreadMarker, ui: &Ui, item: &Item, frame: NSRect) -> Ti
     }
     view.addSubview(&picture);
 
-    // Added last, so it stays above an App Icons picture.
-    if item.badge {
-        let (name, x, y) = if style == Style::AppIcons {
-            ("minus.circle.fill", frame.size.width - m.badge - 4.0, 4.0)
+    // Added last, so they stay above an App Icons picture.
+    let mut spoken = format!("{}{}", item.title, item.state);
+    for (icon, offset) in item.icons.iter().zip(offsets) {
+        let (right, y) = if style == Style::AppIcons {
+            (frame.size.width - 4.0, 4.0)
         } else {
             let y = header_y + (m.icon - m.badge) / 2.0;
-            ("minus.circle", frame.size.width - padding - m.badge, y)
+            (frame.size.width - padding, y)
         };
+        let (name, description) = icon.symbol(style == Style::AppIcons);
         let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-            &NSString::from_str(name),
-            Some(&NSString::from_str("minimized")),
+            &NSString::from_str(&name),
+            Some(&NSString::from_str(&description)),
         );
-        let badge = image_view(mtm, rect(x, y, m.badge, m.badge), symbol.as_deref());
+        let badge = image_view(
+            mtm,
+            rect(right - offset, y, m.badge, m.badge),
+            symbol.as_deref(),
+        );
         view.addSubview(&badge);
+        // Not what `state` already says.
+        if !item.state.ends_with(&description) {
+            spoken = format!("{spoken}, {description}");
+        }
+    }
+
+    // The Dock badge sits on the top right corner of the app icon.
+    if let Some(text) = &item.badge {
+        let (font, right, top) = if style == Style::AppIcons {
+            let icon = picture.frame();
+            let right = icon.origin.x + icon.size.width;
+            (0.6, right, icon.origin.y + icon.size.height)
+        } else {
+            // Smaller on the small icon; into the gap before the title, never over it.
+            (0.5, padding + m.icon + 4.0, header_y + m.icon + 5.0)
+        };
+        let font = (m.badge * font).round();
+        view.addSubview(&dock_badge(
+            mtm,
+            text,
+            font,
+            right.min(frame.size.width),
+            top.min(frame.size.height),
+        ));
+        spoken = format!("{spoken}, badge {text}");
     }
 
     view.setAccessibilityElement(true);
-    view.setAccessibilityLabel(Some(&NSString::from_str(&format!(
-        "{}{}",
-        item.title, item.state
-    ))));
+    view.setAccessibilityLabel(Some(&NSString::from_str(&spoken)));
 
     Tile { view, picture }
+}
+
+/// A red pill with white text whose top right corner is at (`right`, `top`).
+fn dock_badge(
+    mtm: MainThreadMarker,
+    text: &str,
+    size: f64,
+    right: f64,
+    top: f64,
+) -> Retained<NSView> {
+    let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+    label.setFont(Some(&NSFont::boldSystemFontOfSize(size)));
+    label.setTextColor(Some(&NSColor::whiteColor()));
+    label.sizeToFit();
+    let text = label.frame().size;
+    let height = size + 4.0;
+    let width = (text.width + 4.0).ceil().max(height);
+    let pill = NSView::initWithFrame(
+        NSView::alloc(mtm),
+        rect(right - width, top - height, width, height),
+    );
+    let red = NSColor::colorWithSRGBRed_green_blue_alpha(0.86, 0.13, 0.1, 1.0);
+    style_layer(&pill, height / 2.0, 0.0, &red, &red);
+    label.setFrame(rect(
+        (width - text.width) / 2.0,
+        (height - text.height) / 2.0,
+        text.width,
+        text.height,
+    ));
+    pill.addSubview(&label);
+    pill
 }
 
 #[cfg(test)]
@@ -1368,6 +1648,77 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn auto_takes_the_largest_size_that_fits() {
+        for &style in Style::ALL {
+            let auto = |count| auto_size(style, &vec![WIDE; count], MAX);
+            assert_eq!(auto(1), Size::Large, "{style:?}");
+            assert_eq!(auto(200), Size::Small, "{style:?}");
+        }
+        // 13 rows of 53 points fit in 750, 17 of 42, 22 of 34.
+        let titles = |count| auto_size(Style::Titles, &vec![WIDE; count], MAX);
+        assert_eq!(
+            [titles(13), titles(14), titles(17), titles(18)],
+            [Size::Large, Size::Medium, Size::Medium, Size::Small]
+        );
+    }
+
+    #[test]
+    fn badge_text_is_short() {
+        for (text, shown) in [
+            ("", None),
+            ("  ", None),
+            ("7", Some("7")),
+            ("999", Some("999")),
+            ("1000", Some("99+")),
+            ("1,234", Some("99+")),
+            ("new", Some("new")),
+            ("ใหม่ล่าสุด", Some("ใหม")),
+        ] {
+            assert_eq!(badge_text(text).as_deref(), shown, "{text}");
+        }
+    }
+
+    #[test]
+    fn icons_do_not_overlap_and_the_least_important_drop_first() {
+        assert_eq!(icon_offsets(3, 100.0, 18.0), [18.0, 40.0, 62.0]);
+        assert_eq!(icon_offsets(5, 61.0, 18.0), [18.0, 40.0]);
+        assert!(icon_offsets(5, 10.0, 18.0).is_empty());
+        let m = thumbs();
+        assert_eq!(icons_width(1, &m), m.badge + 6.0);
+        assert_eq!(icons_width(3, &m), 62.0 + 6.0);
+        assert!(Icon::Minimized.symbol(true).0.ends_with(".fill"));
+    }
+
+    #[test]
+    fn icons_are_ordered_by_importance() {
+        let mut options = Options::load();
+        options.status_icons = true;
+        options.hidden_icon = true;
+        options.full_screen_icon = true;
+        options.windowless_icon = true;
+        options.space_numbers = true;
+        let info = Info {
+            minimized: true,
+            hidden_mark: true,
+            full_screen: true,
+            space_mark: SpaceMark::Number(2),
+            ..Default::default()
+        };
+        assert_eq!(
+            icons_of(&info, options),
+            [
+                Icon::Minimized,
+                Icon::Hidden,
+                Icon::FullScreen,
+                Icon::Windowless,
+                Icon::Space(2)
+            ]
+        );
+        options.status_icons = false;
+        assert!(icons_of(&info, options).is_empty());
     }
 
     #[test]

@@ -61,11 +61,28 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
   sets, key groups and disabled apps apply as soon as they change.
   A missing or unknown value means the default (listed first).
   - `style`: `Thumbnails`, `App Icons`, `Titles` (also quick choices in the menu).
-  - `size`: `medium`, `small` (x0.8), `large` (x1.25).
+  - `size`: `medium`, `small` (x0.8), `large` (x1.25), `auto`: the largest of the three at which every entry is on
+    one page with pictures at full size (no shrinking), else small. Chosen at open and kept for the session.
   - `theme`: `style` (Thumbnails light, Titles dark, App Icons follows the system), `system`, `light`, `dark`.
   - `titleText`: `window` (app name when empty), `app`, `both` ("app - title", app name when empty).
   - `truncation`: `end`, `middle`, `start`.
-  - `statusIcons` (bool, default true): off hides the minimized badge and its space.
+  - `statusIcons` (bool, default true): off hides all status icons and their space. With it on, the minimized
+    icon always shows, and these bools (default true) add more: `spaceNumbers`, `fullScreenIcon`, `hiddenIcon`,
+    `windowlessIcon`. Order of importance: minimized, hidden, full screen, no window, Space; when room is short the
+    last ones are dropped, and titles truncate before the icons. The Space number counts every Space of the
+    window's display (full-screen Spaces too) from 1 and shows only when that display has more than one; a window on
+    several Spaces of a display gets a star. Space data is queried only when `spaceNumbers` or `fullScreenIcon`
+    can show.
+  - `appBadges` (bool, default true): the Dock's badge (`AXStatusLabel` of the `AXApplicationDockItem` with the
+    app's bundle path) on the app icon. Read off the main thread after the panel shows, dropped if the session
+    changed, never logged. Over 3 characters: "99+" for a number, else the first 3.
+  - `tileButtons` (bool, default true): off means no hover buttons.
+  - `showOn`: `active` (the screen under the pointer, else the main one), `pointer` (the same), `menubar` (the
+    first of NSScreen.screens). `screens: current` uses the same screen.
+  - `delay`: `0`, `100`, `200`, `300`, `500` ms before the panel shows. The session, selection and keys work at
+    once; a release before then switches and the panel never shows. Outside clicks are watched only once it shows.
+  - `fadeOut` (bool, default false): the panel fades over 150 ms on close, ignoring the mouse. Focus does not
+    wait for it. A new open ends the fade at once.
   - `sets` (string): one line per set, `shortcut,release,apps,spaces,screens`, e.g. `command+48,switch,,,`
     (48 is the Tab key code; `switch` or `stay`; an empty filter follows the general setting). Unusable and
     repeated lines are dropped; with none left, ⌘Tab.
@@ -77,7 +94,7 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
   - Titles: vertical list, one row per window (app icon, title, minimized badge). Width follows the longest
     title within 320-640 pt (scaled by size); longer lists show fixed pages of rows. No window images are captured.
 - Settings window: one non-resizable panel, created on first use and reused, closed with its button or Esc.
-  Tabs "หน้าตา" (appearance), "หน้าต่าง" (which windows) and "ปุ่ม" (shortcuts, keys, mouse, disabled apps); it shows the stored values each time it opens and
+  Tabs "หน้าตา" (appearance, status icons, badges, tile buttons), "หน้าต่าง" (which windows), "ปุ่ม" (shortcuts, keys, mouse, disabled apps) and "การแสดง" (screen, delay, fade); it shows the stored values each time it opens and
   follows the menu. Recording a shortcut ends with Esc, a tab or set change, or the window losing focus. The text lists are saved on every change; "เพิ่มแอป…" appends the bundle IDs of apps chosen
   from /Applications (system apps included). In the text view Tab leaves the field and Esc closes the window. A main menu with an Edit
   menu (never drawn) provides the editing shortcuts.
