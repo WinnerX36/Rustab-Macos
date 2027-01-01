@@ -23,10 +23,16 @@
 
 ## Open
 - Memory is about 66 MB after launch and 114 MB with the Settings window open. Settings is not freed when closed.
-- Code cleanup after a review of everything since 0.1.0.
+- Code cleanup found by review, not applied or compiled yet:
+  - `capture.rs`: `start` and `one` repeat the same capture code. `windows.rs`: repeated CF array handling, `ax_position` and `ax_size`.
+  - `settings.rs`: four checkbox handlers can be one; `KEYS` repeats `TOGGLES` and `FLAGS`. `Release` in `hotkey.rs` can use `choice!`.
+  - `with_ui`, `with_preview` and `with_controls` can return a value like `with_switcher`.
+  - `hotkey.rs`: three paths clear `session` without `State::end()`. A held key may reach the next app (from reading, not reproduced).
+  - With background capture on, the permission check in `capture::cached` runs once per picture, about 2 ms each.
 - Left out: Pro license, auto update, crash reports, notarization. Native tabs get no separate entries.
 
 ## Commands
 - `cargo clippy --all-targets -- -D warnings && cargo test`
 - `./bundle.sh && open rustab.app` (quit the running copy first); `./bundle.sh dmg` makes the installer
 - Log: `~/Library/Logs/rustab/rustab.log`
+- Builds are signed with the self-signed `rustab-dev` identity in the Mac's Keychain. Keep it: a new one means granting Accessibility and Screen Recording again.
