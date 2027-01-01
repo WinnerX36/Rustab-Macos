@@ -15,6 +15,7 @@ use objc2_screen_capture_kit::{
 };
 
 use crate::panel::{self, Request};
+use crate::windows;
 
 /// Changes on every open and close; results from an older one are dropped.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -120,7 +121,7 @@ pub(crate) fn start(requests: Vec<Request>, started: Instant) {
                                 config.setIgnoreShadowsSingleWindow(true);
                                 (filter, config)
                             };
-                            capture(batch.clone(), index, &filter, &config);
+                            capture(batch.clone(), index, id, &filter, &config);
                         }
                         None => batch.finish(index, None),
                     }
@@ -139,6 +140,7 @@ pub(crate) fn start(requests: Vec<Request>, started: Instant) {
 fn capture(
     batch: Arc<Batch>,
     index: usize,
+    id: u32,
     filter: &SCContentFilter,
     config: &SCStreamConfiguration,
 ) {
@@ -147,6 +149,8 @@ fn capture(
             // SAFETY: the handler's image is valid here; retaining keeps it past the return.
             Image(unsafe { CFRetained::retain(image) })
         });
+        // ScreenCaptureKit fails for a full-screen window whose Space is not showing.
+        let image = image.or_else(|| windows::picture(id).map(Image));
         if image.is_none() {
             // SAFETY: error is nil or valid for the duration of the handler.
             let code = unsafe { error.as_ref() }.map_or(0, |error| error.code());
