@@ -89,6 +89,15 @@ impl Rules {
     }
 }
 
+/// Search: every word of `query` is in the app name or the title, in any case.
+pub(crate) fn matches(query: &str, app: &str, title: &str) -> bool {
+    let text = format!("{app}\n{title}").to_lowercase();
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .all(|word| text.contains(word))
+}
+
 /// (bundle ID, lowercase title text); no text means the whole app.
 fn parse(text: &str) -> Vec<(&str, Option<String>)> {
     text.lines()
@@ -298,6 +307,27 @@ mod tests {
 
     fn ids(rules: Rules) -> Vec<u32> {
         run(&mixed(), &rules, true).0
+    }
+
+    #[test]
+    fn search_matches_every_word() {
+        let (app, title) = ("Google Chrome", "รายงานประจำปี 2026 - Docs");
+        for query in [
+            "",
+            "  ",
+            "chrome",
+            "CHROME docs",
+            "docs google",
+            "รายงาน",
+            "ปี chr",
+            "ประจำ 2026",
+        ] {
+            assert!(matches(query, app, title), "{query}");
+        }
+        for query in ["safari", "chrome safari", "รายจ่าย", "chromeรายงาน"]
+        {
+            assert!(!matches(query, app, title), "{query}");
+        }
     }
 
     #[test]

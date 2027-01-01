@@ -4,18 +4,19 @@ use std::time::{Duration, Instant};
 use dispatch2::{DispatchQueue, DispatchTime};
 
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{AllocAnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSAccessibility, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua,
-    NSAppearanceNameDarkAqua, NSBackingStoreType, NSColor, NSEvent, NSFont, NSImage,
-    NSImageScaling, NSImageView, NSLineBreakMode, NSPanel, NSPopUpMenuWindowLevel,
-    NSRunningApplication, NSScreen, NSTextAlignment, NSTextField, NSTrackingArea,
+    NSAppearanceNameDarkAqua, NSBackingStoreType, NSColor, NSControl, NSControlTextEditingDelegate,
+    NSEvent, NSFont, NSImage, NSImageScaling, NSImageView, NSLineBreakMode, NSPanel,
+    NSPopUpMenuWindowLevel, NSRunningApplication, NSScreen, NSTextAlignment, NSTextField,
+    NSTextFieldBezelStyle, NSTextFieldDelegate, NSTextInputClient, NSTextView, NSTrackingArea,
     NSTrackingAreaOptions, NSView, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
     NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_graphics::CGImage;
-use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSArray, NSNotification, NSPoint, NSRect, NSSize, NSString};
 
 use crate::settings::Options;
 use crate::windows::{Info, SpaceMark, Window};
@@ -25,6 +26,8 @@ const HEADER_GAP: f64 = 8.0;
 /// Between status icons.
 const ICON_GAP: f64 = 4.0;
 const FADE: f64 = 0.15;
+/// The narrowest panel that holds the search field.
+const SEARCH_WIDTH: f64 = 320.0;
 
 define_class!(
     // SAFETY: NSVisualEffectView may be subclassed and Effect has no Drop.
@@ -62,6 +65,73 @@ define_class!(
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
             crate::mouse_up(event.locationInWindow());
+        }
+    }
+
+    // SAFETY: NSObjectProtocol has no safety requirements.
+    unsafe impl NSObjectProtocol for Effect {}
+
+    // SAFETY: the methods match the optional NSControlTextEditingDelegate signatures.
+    unsafe impl NSControlTextEditingDelegate for Effect {
+        #[unsafe(method(controlTextDidChange:))]
+        fn text_did_change(&self, notification: &NSNotification) {
+            let field = notification
+                .object()
+                .and_then(|object| object.downcast::<NSTextField>().ok());
+            if let Some(field) = field {
+                objc2::rc::autoreleasepool(|_| {
+                    crate::search_changed(&field.stringValue().to_string());
+                });
+            }
+        }
+
+        #[unsafe(method(control:textView:doCommandBySelector:))]
+        fn do_command(&self, _control: &NSControl, view: &NSTextView, command: Sel) -> bool {
+            // While composing, every key is the input method's.
+            !view.hasMarkedText() && crate::search_command(command)
+        }
+    }
+
+    // SAFETY: NSTextFieldDelegate has no required methods.
+    unsafe impl NSTextFieldDelegate for Effect {}
+);
+
+thread_local! {
+    /// The session in search. Apart from `UI`, which is moved out while AppKit asks.
+    static SEARCHING: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+define_class!(
+    // SAFETY: NSPanel may be subclassed and KeyPanel has no Drop.
+    #[unsafe(super(NSPanel))]
+    #[thread_kind = MainThreadOnly]
+    struct KeyPanel;
+
+    impl KeyPanel {
+        // Key without activating the app, and only for search.
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key(&self) -> bool {
+            SEARCHING.get().is_some()
+        }
+
+        // Only now may the tap let keys through.
+        #[unsafe(method(becomeKeyWindow))]
+        fn become_key(&self) {
+            // SAFETY: NSWindow's own method, with no arguments.
+            let _: () = unsafe { msg_send![super(self), becomeKeyWindow] };
+            if let Some(session) = SEARCHING.get() {
+                crate::hotkey::search_ready(session);
+            }
+        }
+
+        #[unsafe(method(resignKeyWindow))]
+        fn resign_key(&self) {
+            // SAFETY: NSWindow's own method, with no arguments.
+            let _: () = unsafe { msg_send![super(self), resignKeyWindow] };
+            // Cleared before our own closes.
+            if let Some(session) = SEARCHING.get() {
+                crate::search_lost(session);
+            }
         }
     }
 );
@@ -624,7 +694,11 @@ struct Ui {
     tile_buttons: bool,
     truncation: Truncation,
     dark: bool,
-    /// Selected window's name under the App Icons grid.
+    /// The search field, while searching.
+    field: Option<Retained<NSTextField>>,
+    /// Entries not listed now but still holding their thumbnails and badges.
+    rest: Vec<Item>,
+    /// Selected window's name under the App Icons grid, or that nothing matches.
     name: Option<Retained<NSTextField>>,
     /// Width of the longest title row; only used by the title list.
     widest: f64,
@@ -684,22 +758,23 @@ pub(crate) fn update_list(windows: &[Window], selected: Option<usize>, options: 
     let mtm = MainThreadMarker::new().expect("main thread");
     with_ui(|ui| {
         let mut old = std::mem::take(&mut ui.items);
+        old.append(&mut ui.rest);
         ui.items = windows
             .iter()
             .map(|window| {
                 let mut item = item(window, options);
-                // By pid: every entry without a window has ID 0.
-                item.badge = old
+                // By both: every entry without a window has ID 0.
+                let found = old
                     .iter()
-                    .find(|old| old.pid == item.pid)
-                    .and_then(|old| old.badge.clone());
-                item.thumbnail = old
-                    .iter_mut()
-                    .find(|old| old.id == item.id)
-                    .and_then(|old| old.thumbnail.take());
+                    .position(|old| (old.id, old.pid) == (item.id, item.pid));
+                if let Some(found) = found.map(|at| old.swap_remove(at)) {
+                    item.badge = found.badge;
+                    item.thumbnail = found.thumbnail;
+                }
                 item
             })
             .collect();
+        ui.rest = old;
         ui.selected = selected;
         if ui.style == Style::Titles {
             ui.widest = title_widest(ui, mtm);
@@ -865,6 +940,34 @@ pub(crate) fn prepare(
     requests
 }
 
+/// Adds the search field and gives it the keyboard.
+pub(crate) fn start_search(session: u32) {
+    let mtm = MainThreadMarker::new().expect("main thread");
+    with_ui(|ui| {
+        SEARCHING.set(Some(session));
+        let field = search_field(ui, mtm);
+        // SAFETY: the delegate is the content view, which outlives the field.
+        unsafe { field.setDelegate(Some(ProtocolObject::from_ref(&*ui.effect))) };
+        ui.effect.addSubview(&field);
+        ui.field = Some(field.clone());
+        rebuild(ui, mtm);
+        ui.panel.makeKeyAndOrderFront(None);
+        ui.panel.makeFirstResponder(Some(&field));
+    });
+}
+
+fn search_field(ui: &Ui, mtm: MainThreadMarker) -> Retained<NSTextField> {
+    let field = NSTextField::textFieldWithString(&NSString::from_str(""), mtm);
+    field.setPlaceholderString(Some(&NSString::from_str("ค้นหา")));
+    field.setFont(Some(&NSFont::systemFontOfSize(ui.metrics.font)));
+    field.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
+    field
+}
+
+fn field_height(m: &Metrics) -> f64 {
+    (m.font * 1.8).round()
+}
+
 pub(crate) fn reveal() {
     with_ui(|ui| ui.panel.orderFrontRegardless());
 }
@@ -873,7 +976,7 @@ pub(crate) fn reveal() {
 pub(crate) fn set_badges(badges: &[(i32, String)]) {
     with_ui(|ui| {
         let mut any = false;
-        for item in &mut ui.items {
+        for item in ui.items.iter_mut().chain(&mut ui.rest) {
             let found = badges.iter().find(|(pid, _)| *pid == item.pid);
             item.badge = found.and_then(|(_, text)| badge_text(text));
             any |= item.badge.is_some();
@@ -906,7 +1009,11 @@ pub(crate) fn update(selected: Option<usize>) {
 pub(crate) fn set_thumbnail(id: u32, image: &CGImage) {
     with_ui(|ui| {
         let found = ui.items.iter().position(|item| item.id == id);
-        let Some((index, item)) = found.map(|index| (index, &mut ui.items[index])) else {
+        let item = match found {
+            Some(index) => Some(&mut ui.items[index]),
+            None => ui.rest.iter_mut().find(|item| item.id == id),
+        };
+        let Some(item) = item else {
             return;
         };
         let size = NSSize::new(
@@ -915,8 +1022,8 @@ pub(crate) fn set_thumbnail(id: u32, image: &CGImage) {
         );
         let image = NSImage::initWithCGImage_size(NSImage::alloc(), image, size);
         item.thumbnail = Some(image.clone());
-        if let Some(tile) = index
-            .checked_sub(ui.first)
+        if let Some(tile) = found
+            .and_then(|index| index.checked_sub(ui.first))
             .and_then(|offset| ui.tiles.get(offset))
         {
             let area = tile.view.frame().size;
@@ -935,6 +1042,10 @@ thread_local! {
 
 /// Hides the panel, at once or by fading it out. While fading it ignores the mouse.
 pub(crate) fn close(fade: bool) {
+    // A fading panel would keep the keyboard.
+    if SEARCHING.get().is_some() {
+        return hide();
+    }
     let mut fading = false;
     with_ui(|ui| {
         fading = fade && ui.panel.isVisible();
@@ -969,8 +1080,16 @@ fn fade_step(fade: u64, started: Instant) {
 /// Hides the panel and releases all tiles and images.
 pub(crate) fn hide() {
     FADING.set(FADING.get() + 1);
+    // Before `orderOut`, so that giving up the keyboard here cancels nothing.
+    SEARCHING.set(None);
     with_ui(|ui| {
         ui.panel.orderOut(None);
+        if let Some(field) = ui.field.take() {
+            // SAFETY: clearing a delegate is always allowed.
+            unsafe { field.setDelegate(None) };
+            field.removeFromSuperview();
+        }
+        ui.rest.clear();
         ui.panel.setAlphaValue(1.0);
         // Only after a fade: setting it at all can end click-through at the clear corners.
         if ui.panel.ignoresMouseEvents() {
@@ -1030,13 +1149,19 @@ fn set_selected(view: &NSView, selected: bool, m: &Metrics, dark: bool) {
 
 fn create(mtm: MainThreadMarker) -> Ui {
     let frame = rect(0.0, 0.0, 100.0, 100.0);
-    let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
-        NSPanel::alloc(mtm),
-        frame,
-        NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
-        NSBackingStoreType::Buffered,
-        false,
-    );
+    let mask = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+    let panel = KeyPanel::alloc(mtm).set_ivars(());
+    // SAFETY: NSPanel's designated initializer.
+    let panel: Retained<KeyPanel> = unsafe {
+        msg_send![
+            super(panel),
+            initWithContentRect: frame,
+            styleMask: mask,
+            backing: NSBackingStoreType::Buffered,
+            defer: false
+        ]
+    };
+    let panel = panel.into_super();
     // SAFETY: the panel lifetime is managed by the retained reference.
     unsafe { panel.setReleasedWhenClosed(false) };
     panel.setLevel(NSPopUpMenuWindowLevel);
@@ -1084,6 +1209,8 @@ fn create(mtm: MainThreadMarker) -> Ui {
         tile_buttons: true,
         truncation: Truncation::End,
         dark: false,
+        field: None,
+        rest: Vec::new(),
         name: None,
         widest: 0.0,
         max: (0.0, 0.0),
@@ -1145,16 +1272,41 @@ pub(crate) fn target_screen(mtm: MainThreadMarker, show_on: ShowOn) -> Option<Re
 }
 
 fn current_layout(ui: &Ui) -> Layout {
+    if ui.field.is_none() {
+        return entries_layout(ui, ui.max);
+    }
+    let m = &ui.metrics;
+    let strip = field_height(m) + GAP;
+    let layout = entries_layout(ui, (ui.max.0, ui.max.1 - strip));
+    let empty = ui
+        .items
+        .is_empty()
+        .then_some(2.0 * m.padding + m.text_height);
+    add_strip(layout, strip, SEARCH_WIDTH.min(ui.max.0), empty)
+}
+
+/// Makes room for the search field above the tiles. `empty` is the height with no entry.
+fn add_strip(mut layout: Layout, strip: f64, min_width: f64, empty: Option<f64>) -> Layout {
+    let width = layout.size.0.max(min_width);
+    for tile in &mut layout.tiles {
+        tile.x += (width - layout.size.0) / 2.0;
+        tile.y += strip;
+    }
+    layout.size = (width, empty.unwrap_or(layout.size.1) + strip);
+    layout
+}
+
+fn entries_layout(ui: &Ui, max: (f64, f64)) -> Layout {
     let m = &ui.metrics;
     let sizes: Vec<_> = match ui.style {
         Style::Thumbnails => ui.items.iter().map(|item| item.size).collect(),
         // Square icons.
         Style::AppIcons => vec![(1.0, 1.0); ui.items.len()],
         Style::Titles => {
-            return title_layout(ui.items.len(), ui.widest, ui.max, ui.selected, m);
+            return title_layout(ui.items.len(), ui.widest, max, ui.selected, m);
         }
     };
-    layout(&sizes, ui.max, ui.selected, m)
+    layout(&sizes, max, ui.selected, m)
 }
 
 fn rebuild(ui: &mut Ui, mtm: MainThreadMarker) {
@@ -1185,13 +1337,29 @@ fn rebuild(ui: &mut Ui, mtm: MainThreadMarker) {
     if let Some(name) = ui.name.take() {
         name.removeFromSuperview();
     }
-    if ui.style == Style::AppIcons {
-        let m = ui.metrics;
-        let name = title_label("", ui, mtm);
+    let m = ui.metrics;
+    // Only moved, never added again: that would lose the keyboard and any marked text.
+    if let Some(field) = &ui.field {
+        let h = field_height(&m);
+        let y = height - m.padding - h;
+        field.setFrame(rect(m.padding, y, width - 2.0 * m.padding, h));
+    }
+    let nothing = ui.field.is_some() && ui.items.is_empty();
+    if nothing || ui.style == Style::AppIcons {
+        let text = if nothing {
+            "ไม่พบหน้าต่าง"
+        } else {
+            ""
+        };
+        let name = title_label(text, ui, mtm);
         name.setAlignment(NSTextAlignment::Center);
         name.setFrame(rect(
             m.padding,
-            (m.padding + m.footer - m.text_height) / 2.0,
+            if nothing {
+                m.padding
+            } else {
+                (m.padding + m.footer - m.text_height) / 2.0
+            },
             width - 2.0 * m.padding,
             m.text_height,
         ));
@@ -1207,7 +1375,8 @@ fn rebuild(ui: &mut Ui, mtm: MainThreadMarker) {
 }
 
 fn show_name(ui: &Ui) {
-    if let Some(name) = &ui.name {
+    // With no entry the label says so.
+    if let Some(name) = ui.name.as_ref().filter(|_| !ui.items.is_empty()) {
         let title = ui
             .selected
             .and_then(|selected| ui.items.get(selected))
@@ -1533,6 +1702,33 @@ mod tests {
             &layout(&sizes, (200.0, 750.0), None, &thumbs()),
             (200.0, 750.0),
         );
+    }
+
+    #[test]
+    fn search_strip_sits_above_the_tiles() {
+        let plain = layout(&[(100.0, 100.0)], MAX, Some(0), &thumbs());
+        let (x, y, w, h) = (
+            plain.tiles[0].x,
+            plain.tiles[0].y,
+            plain.size.0,
+            plain.size.1,
+        );
+        let searched = add_strip(plain, 40.0, 320.0, None);
+        check(&searched, MAX);
+        assert_eq!(searched.size, (320.0, h + 40.0));
+        assert_eq!(searched.tiles[0].x, x + (320.0 - w) / 2.0);
+        assert_eq!(searched.tiles[0].y, y + 40.0);
+        let none = layout(&[], MAX, None, &thumbs());
+        assert_eq!(
+            add_strip(none, 40.0, 320.0, Some(78.0)).size,
+            (320.0, 118.0)
+        );
+    }
+
+    #[test]
+    fn up_and_down_with_no_entry_stay_put() {
+        assert_eq!(vertical_target(&[], 0, true), 0);
+        assert_eq!(vertical_target(&[], 0, false), 0);
     }
 
     #[test]

@@ -49,16 +49,17 @@ const DISABLED_KEY: &str = "disabledApps";
 const MAX_SETS: usize = 9;
 const KEY_ESCAPE: u16 = 53;
 /// (label, key, default) of the checkboxes on the keys tab; the tag is the index.
-const TOGGLES: [(&str, &str, bool); 5] = [
+const TOGGLES: [(&str, &str, bool); 6] = [
     ("ปุ่มลูกศรเลื่อนตัวเลือก", "arrows", true),
     ("ปุ่ม H J K L แบบ vim (H จะไม่ซ่อนแอป)", "vim", false),
     ("ปุ่มคำสั่ง W M F Q H Return Space", "actionKeys", true),
+    ("S ค้นหา", "searchKey", true),
     ("ชี้เมาส์เพื่อเลือก", "mouseHover", false),
     ("คลิกเมาส์เพื่อสลับ", "mouseClick", true),
 ];
 /// More checkboxes: (label, key, default), in the order of `Options::load`. The first is on the
-/// display tab, the rest on the look tab.
-const FLAGS: [(&str, &str, bool); 7] = [
+/// display tab, the last two as well, the rest on the look tab.
+const FLAGS: [(&str, &str, bool); 9] = [
     ("ค่อย ๆ จางเมื่อปิด", "fadeOut", false),
     ("เลข Space", "spaceNumbers", true),
     ("ไอคอนเต็มจอ", "fullScreenIcon", true),
@@ -66,7 +67,11 @@ const FLAGS: [(&str, &str, bool); 7] = [
     ("ไอคอนแอปไม่มีหน้าต่าง", "windowlessIcon", true),
     ("ป้ายแจ้งเตือนจาก Dock", "appBadges", true),
     ("ปุ่มบนรายการเมื่อชี้เมาส์", "tileButtons", true),
+    ("ดูตัวอย่างหน้าต่างที่เลือก", "preview", false),
+    ("ค่อยๆ แสดงตัวอย่าง", "previewFade", true),
 ];
+/// Where the flags of the display tab start again in `FLAGS`.
+const DISPLAY_FLAGS: usize = 7;
 /// Popup tags on the keys tab.
 const SET_TAG: usize = 100;
 const GENERAL: &str = "ตามแท็บหน้าต่าง";
@@ -156,9 +161,11 @@ fn parse_sets(text: &str) -> Vec<SetPref> {
             continue;
         }
         let mut set = SetPref::new(shortcut);
-        if fields.next() == Some("stay") {
-            set.release = Release::Stay;
-        }
+        set.release = match fields.next() {
+            Some("stay") => Release::Stay,
+            Some("search") => Release::Search,
+            _ => Release::Switch,
+        };
         let mut field = || fields.next();
         let name = field();
         set.apps = Apps::ALL.iter().copied().find(|v| name == Some(v.name()));
@@ -182,10 +189,10 @@ fn sets_text(sets: &[SetPref]) -> String {
         format!(
             "{},{},{},{},{}\n",
             set.shortcut.to_text(),
-            if set.release == Release::Stay {
-                "stay"
-            } else {
-                "switch"
+            match set.release {
+                Release::Switch => "switch",
+                Release::Stay => "stay",
+                Release::Search => "search",
             },
             set.apps.map_or("", Apps::name),
             set.spaces.map_or("", Spaces::name),
@@ -220,8 +227,9 @@ pub(crate) fn config() -> Config {
             release: set.release,
         });
     }
-    let [arrows, vim, actions, ..] = TOGGLES.map(|(_, key, default)| flag(key, default));
+    let [arrows, vim, actions, search, ..] = TOGGLES.map(|(_, key, default)| flag(key, default));
     (config.arrows, config.vim, config.actions) = (arrows, vim, actions);
+    config.search = search;
     config
 }
 
@@ -257,6 +265,8 @@ pub(crate) struct Options {
     pub(crate) windowless_icon: bool,
     pub(crate) app_badges: bool,
     pub(crate) tile_buttons: bool,
+    pub(crate) preview: bool,
+    pub(crate) preview_fade: bool,
 }
 
 impl Options {
@@ -274,6 +284,8 @@ impl Options {
             windowless_icon,
             app_badges,
             tile_buttons,
+            preview,
+            preview_fade,
         ] = FLAGS.map(|(_, key, default)| flag(key, default));
         Options {
             show_on: ShowOn::from_name(string(SHOW_ON_KEY).as_deref()),
@@ -285,6 +297,8 @@ impl Options {
             windowless_icon,
             app_badges,
             tile_buttons,
+            preview,
+            preview_fade,
             style: Style::from_name(string(STYLE_KEY).as_deref()),
             size: Size::from_name(string(SIZE_KEY).as_deref()),
             theme: Theme::from_name(string(THEME_KEY).as_deref()),
@@ -486,10 +500,10 @@ fn choose_for_set(popup: usize, choice: usize) {
         let filter = choice.checked_sub(1);
         match popup {
             1 => {
-                set.release = if choice == 1 {
-                    Release::Stay
-                } else {
-                    Release::Switch
+                set.release = match choice {
+                    1 => Release::Stay,
+                    2 => Release::Search,
+                    _ => Release::Switch,
                 };
             }
             2 => set.apps = filter.and_then(|at| Apps::ALL.get(at).copied()),
@@ -702,7 +716,11 @@ fn refresh_sets(controls: &Controls) {
     let position = |at: Option<usize>| at.map_or(0, |at| at + 1);
     let chosen = [
         shown,
-        usize::from(set.release == Release::Stay),
+        match set.release {
+            Release::Switch => 0,
+            Release::Stay => 1,
+            Release::Search => 2,
+        },
         position(Apps::ALL.iter().position(|&v| set.apps == Some(v))),
         position(Spaces::ALL.iter().position(|&v| set.spaces == Some(v))),
         position(Screens::ALL.iter().position(|&v| set.screens == Some(v))),
@@ -885,7 +903,7 @@ fn add_tab(tabs: &NSTabView, label: &str, mtm: MainThreadMarker) -> Retained<NSV
 
 fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
     const WIDTH: f64 = 440.0;
-    const HEIGHT: f64 = 560.0;
+    const HEIGHT: f64 = 582.0;
     // A panel, because it closes on Esc by itself.
     let window = NSPanel::initWithContentRect_styleMask_backing_defer(
         NSPanel::alloc(mtm),
@@ -935,7 +953,7 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         toggle.setTag(tag as isize);
         toggle
     };
-    let mut look_flags: Vec<_> = (1..FLAGS.len())
+    let mut look_flags: Vec<_> = (1..DISPLAY_FLAGS)
         .map(|tag| flag_box(tag, y - 28.0 - 24.0 * tag as f64, &look))
         .collect();
     let y = add_popups(
@@ -1020,7 +1038,7 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
         popup_row(label, std::iter::once(GENERAL).chain(shown).collect())
     };
     let set_rows = [
-        popup_row("เมื่อปล่อยปุ่ม", vec!["สลับหน้าต่าง", "เปิดค้างไว้"]),
+        popup_row("เมื่อปล่อยปุ่ม", vec!["สลับหน้าต่าง", "เปิดค้างไว้", "เริ่มค้นหา"]),
         filter("แอป", Apps::ALL.iter().map(|v| v.label()).collect()),
         filter("Space", Spaces::ALL.iter().map(|v| v.label()).collect()),
         filter("จอ", Screens::ALL.iter().map(|v| v.label()).collect()),
@@ -1071,6 +1089,13 @@ fn create(target: &MenuTarget, mtm: MainThreadMarker) -> Controls {
     );
     let mut flags = vec![flag_box(0, y - 28.0, &display)];
     flags.append(&mut look_flags);
+    flags.extend((DISPLAY_FLAGS..FLAGS.len()).map(|tag| {
+        flag_box(
+            tag,
+            y - 28.0 - 24.0 * (tag + 1 - DISPLAY_FLAGS) as f64,
+            &display,
+        )
+    }));
 
     window.setDelegate(Some(ProtocolObject::from_ref(target)));
     tabs.setDelegate(Some(ProtocolObject::from_ref(target)));
@@ -1122,6 +1147,9 @@ mod tests {
         }
         let text = "option+50,stay,active,showing,current\ncommand+48,switch,,,\n";
         assert_eq!(sets_text(&parse_sets(text)), text);
+        let text = "command+48,search,,,\noption+50,switch,,,\n";
+        assert_eq!(sets_text(&parse_sets(text)), text);
+        assert_eq!(parse_sets("command+48,search")[0].release, Release::Search);
         // Repeated and unusable lines are dropped; unknown values follow the defaults.
         let sets = parse_sets("command+48,?,?\ncommand+48,stay\ncontrol+1");
         assert_eq!(

@@ -128,6 +128,8 @@ pub struct Info {
     pub other_screen: bool,
     /// Points; zero when unknown.
     pub size: (f64, f64),
+    /// Position in the list as opened, which search keeps; set by the caller.
+    pub place: usize,
 }
 
 /// The extra queries the current settings need.

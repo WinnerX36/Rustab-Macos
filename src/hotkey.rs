@@ -45,6 +45,8 @@ pub(crate) enum Command {
     FullScreen,
     Quit,
     Hide,
+    /// Starts search in the open switcher.
+    Search,
     Recorded(Shortcut),
     RecordCancel,
 }
@@ -54,6 +56,8 @@ pub(crate) enum Release {
     Switch,
     /// The switcher stays open until commit or cancel.
     Stay,
+    /// Releasing the modifiers keeps the switcher open and starts search.
+    Search,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +73,8 @@ pub(crate) struct Config {
     pub(crate) vim: bool,
     /// W, M, F, Q, H, Return and Space. Esc always works, as do Return and Space with `Release::Stay`.
     pub(crate) actions: bool,
+    /// S starts search.
+    pub(crate) search: bool,
 }
 
 impl Config {
@@ -91,6 +97,7 @@ impl Config {
             arrows: false,
             vim: false,
             actions: false,
+            search: false,
         }
     };
 }
@@ -110,6 +117,10 @@ struct State {
     /// One bit per keycode whose keyDown was swallowed.
     swallowed: [u128; 2],
     recording: bool,
+    /// The open session is in search; means nothing without a session.
+    searching: bool,
+    /// The search field has the keyboard, so keys may pass. Until then they are swallowed.
+    typing: bool,
 }
 
 impl State {
@@ -119,6 +130,8 @@ impl State {
             session: None,
             swallowed: [0; 2],
             recording: false,
+            searching: false,
+            typing: false,
         }
     }
 
@@ -175,6 +188,14 @@ pub(crate) fn end_session(session: u32) {
     // A newer session may already be waiting in the main queue.
     if SESSION.load(Ordering::SeqCst) == session {
         state.session = None;
+    }
+}
+
+/// The search field of `session` has the keyboard.
+pub(crate) fn search_ready(session: u32) {
+    let mut state = state();
+    if SESSION.load(Ordering::SeqCst) == session {
+        state.typing = true;
     }
 }
 
@@ -250,18 +271,28 @@ fn decide(
             return outcome(owned, None);
         }
         EventKind::FlagsChanged => {
-            let released = state.session.is_some_and(|set| {
-                set.release == Release::Switch && !modifiers.contains(set.shortcut.hold)
+            let released = state.session.filter(|set| {
+                !state.searching
+                    && set.release != Release::Stay
+                    && !modifiers.contains(set.shortcut.hold)
             });
-            if released {
-                state.session = None;
-            }
-            return outcome(false, released.then_some(Command::Commit));
+            let command = released.map(|set| {
+                if set.release == Release::Search {
+                    (state.searching, state.typing) = (true, false);
+                    Command::Search
+                } else {
+                    state.session = None;
+                    Command::Commit
+                }
+            });
+            return outcome(false, command);
         }
     }
+    let searching = state.searching && state.session.is_some();
 
     // A session without its modifiers means the release was missed (e.g. behind the lock screen).
     let missed = keycode != KEY_ESCAPE
+        && !searching
         && state.session.is_some_and(|set| {
             set.release == Release::Switch && !modifiers.contains(set.shortcut.hold)
         });
@@ -273,7 +304,9 @@ fn decide(
     if autorepeat {
         // Held since before we took an interest: the app has the keyDown and must get the keyUp.
         if !state.owns(key) {
-            let swallow = !missed && (state.session.is_some() || state.recording);
+            // Held Backspace and arrows must repeat in the search field.
+            let swallow = !(missed || searching && state.typing)
+                && (state.session.is_some() || state.recording);
             return outcome(swallow, cancel);
         }
         // Only navigation repeats: a held W must not close window after window.
@@ -310,10 +343,30 @@ fn decide(
         state.set_owned(key, true);
         return outcome(true, Some(command));
     }
+    if searching && let Some(set) = state.session {
+        let unshifted = |held| Modifiers {
+            shift: false,
+            ..held
+        };
+        // Only the set's own chord moves; a plain Tab belongs to the field.
+        let chord = key == set.shortcut.key && unshifted(modifiers) == unshifted(set.shortcut.hold);
+        let command = if chord {
+            session_command(&state.config, set, key, modifiers)
+        } else if state.typing {
+            return outcome(false, None);
+        } else if keycode == KEY_ESCAPE {
+            state.session = None;
+            Some(Command::Cancel)
+        } else {
+            None
+        };
+        state.set_owned(key, true);
+        return outcome(true, command);
+    }
     if let Some(set) = state.session {
         // Trigger plus an extra Option or Control is someone else's shortcut.
         let hold = set.shortcut.hold;
-        if set.release == Release::Switch
+        if set.release != Release::Stay
             && key == set.shortcut.key
             && ((modifiers.option && !hold.option) || (modifiers.control && !hold.control))
         {
@@ -322,6 +375,9 @@ fn decide(
         let command = session_command(&state.config, set, key, modifiers);
         if matches!(command, Some(Command::Commit | Command::Cancel)) {
             state.session = None;
+        }
+        if command == Some(Command::Search) {
+            (state.searching, state.typing) = (true, false);
         }
         state.set_owned(key, true);
         return outcome(true, command);
@@ -351,6 +407,7 @@ fn decide(
         return outcome(false, None);
     };
     state.session = Some(set);
+    state.searching = false;
     state.set_owned(key, true);
     let open = Command::Open {
         set: index,
@@ -370,15 +427,16 @@ fn session_command(config: &Config, set: Set, key: u16, modifiers: Modifiers) ->
             Command::Next
         });
     }
-    let commits = config.actions || set.release == Release::Stay;
+    let commits = config.actions || set.release != Release::Switch;
     // An extra modifier makes it another shortcut: Control-Command-Q must not quit an app.
-    let actions = config.actions
-        && set.shortcut.hold.contains(Modifiers {
-            shift: false,
-            ..modifiers
-        });
+    let held = set.shortcut.hold.contains(Modifiers {
+        shift: false,
+        ..modifiers
+    });
+    let actions = config.actions && held;
     Some(match i64::from(key) {
         KEY_ESCAPE => Command::Cancel,
+        1 if config.search && held => Command::Search,
         KEY_RETURN | KEY_SPACE if commits => Command::Commit,
         4 if config.vim => Command::Left,
         38 if config.vim => Command::Down,
@@ -648,6 +706,78 @@ mod tests {
         assert_eq!(state.session, None);
         send(&mut state, KeyUp, 36, NONE, true, None);
         send(&mut state, KeyDown, 0, NONE, false, None);
+    }
+
+    #[test]
+    fn s_starts_search_and_keys_reach_the_field() {
+        let mut state = State::new();
+        state.config.search = true;
+        state.config.actions = true;
+        send(&mut state, KeyDown, TAB, CMD, true, Some(open(0, true)));
+        send(&mut state, KeyDown, 1, CMD, true, Some(Command::Search));
+        // Nothing reaches the front app before the field has the keyboard.
+        send(&mut state, KeyDown, 12, CMD, true, None);
+        send(&mut state, KeyUp, 12, CMD, true, None);
+        state.typing = true;
+        let repeat = decide(&mut state, false, KeyDown, 1, CMD, true);
+        assert!(repeat.swallow && repeat.command.is_none());
+        send(&mut state, FlagsChanged, 0, NONE, false, None);
+        send(&mut state, KeyUp, 1, NONE, true, None);
+        // Letters, including the action keys, plain Tab, Return and Esc pass.
+        for key in [13, 46, 12, 1, TAB, 36, 53, 51] {
+            send(&mut state, KeyDown, key, NONE, false, None);
+            let repeat = decide(&mut state, false, KeyDown, key, NONE, true);
+            assert_eq!(repeat, Outcome::default(), "{key}");
+            send(&mut state, KeyUp, key, NONE, false, None);
+        }
+        send(&mut state, KeyDown, 13, CMD, false, None);
+        // The set's own chord still moves, and releasing it does not switch.
+        send(&mut state, KeyDown, TAB, CMD, true, Some(Command::Next));
+        send(
+            &mut state,
+            KeyDown,
+            TAB,
+            SHIFT_CMD,
+            true,
+            Some(Command::Prev),
+        );
+        send(&mut state, FlagsChanged, 0, NONE, false, None);
+        send(&mut state, KeyUp, TAB, NONE, true, None);
+        assert!(state.session.is_some());
+        // The next session starts out of search.
+        state.session = None;
+        send(&mut state, KeyDown, TAB, CMD, true, Some(open(0, true)));
+        send(
+            &mut state,
+            FlagsChanged,
+            0,
+            NONE,
+            false,
+            Some(Command::Commit),
+        );
+    }
+
+    #[test]
+    fn releasing_can_start_search() {
+        let mut state = State::new();
+        state.config.sets[0] = set(CMD, KEY_TAB, Release::Search);
+        send(&mut state, KeyDown, TAB, CMD, true, Some(open(0, true)));
+        send(
+            &mut state,
+            FlagsChanged,
+            0,
+            NONE,
+            false,
+            Some(Command::Search),
+        );
+        send(&mut state, FlagsChanged, 0, NONE, false, None);
+        send(&mut state, KeyUp, TAB, NONE, true, None);
+        send(&mut state, KeyDown, 53, NONE, true, Some(Command::Cancel));
+        assert_eq!(state.session, None);
+        send(&mut state, KeyUp, 53, NONE, true, None);
+        // Return switches before the release, as the release would not.
+        send(&mut state, KeyDown, TAB, CMD, true, Some(open(0, true)));
+        send(&mut state, KeyDown, 36, CMD, true, Some(Command::Commit));
     }
 
     #[test]

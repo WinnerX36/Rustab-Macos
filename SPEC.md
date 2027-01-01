@@ -5,7 +5,7 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
 ## Behavior
 - Up to nine shortcut sets; the default is one, ⌘Tab. A set's shortcut opens the list and selects the second entry
   (previous window); repeat moves on, wraps; with Shift also held it moves back, and opening that way selects the
-  last entry. A shortcut needs Command, Option or Control. Each set has a release action (switch, or stay open)
+  last entry. A shortcut needs Command, Option or Control. Each set has a release action (switch, stay open, or search)
   and may override `apps`, `spaces` and `screens`.
 - Release the modifiers: focus the selected window; unminimize it first when minimized. Return or Space does the
   same; Esc cancels.
@@ -19,6 +19,23 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
   `terminate()` only, never Finder; nothing acts on rustab itself. An extra modifier other than Shift (Control-Command-Q) is not an
   action. Releasing right after M, H or Q on the same entry only closes the switcher, so it does not undo them.
   The tile buttons (see Mouse) do the same for their own entry.
+- Search: S while open (`searchKey`, with no extra modifier besides Shift), or releasing the modifiers of a set
+  whose release action is search (Return or Space before the release still switches). The switcher stays open and
+  gets a text field; the panel takes the keyboard without activating rustab, and the event tap passes keys through
+  so input methods work (until the field has the keyboard they are swallowed). The delay ends at once.
+  - Every space-separated word must be in the app name or window title, in any case (plain substrings, no Unicode
+    normalization). Filtering keeps the list order and thumbnails and selects the first match. With no match the
+    field stays with "ไม่พบหน้าต่าง" and Return does nothing.
+  - Return switches, Esc cancels (while composing, both are the input method's), Up, Down, Tab, Shift-Tab and the
+    set's own shortcut move the selection, Left and Right edit the text. Letters are text, never actions. Releasing
+    the modifiers does not switch. Hover buttons and clicks work.
+  - An outside click or another window taking the keyboard cancels. Closing from search never fades.
+  - The search text is never logged.
+- Preview (`preview`, off): once the panel shows, the selected window's picture is drawn at the window's own place
+  and size in a click-through panel just under the switcher. It is captured 60 ms after the selection settles,
+  only for that window. None without Screen Recording (checked at open), for minimized or windowless entries, or
+  when no picture can be obtained; the previous one is removed at once on every change and on close.
+  `previewFade` (on) fades it in over 100 ms.
 - Mouse: hover selects (off) once the pointer has moved since open; a press selects and its release in the same tile
   switches (on); a click outside the panel cancels and still reaches what is under it. Once the pointer has moved,
   the tile under it shows buttons: quit app, close window, minimize, full screen (top-left; Titles: end of the row).
@@ -85,9 +102,10 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
   - `fadeOut` (bool, default false): the panel fades over 150 ms on close, ignoring the mouse. Focus does not
     wait for it. A new open ends the fade at once.
   - `sets` (string): one line per set, `shortcut,release,apps,spaces,screens`, e.g. `command+48,switch,,,`
-    (48 is the Tab key code; `switch` or `stay`; an empty filter follows the general setting). Unusable and
+    (48 is the Tab key code; `switch`, `stay` or `search`; an empty filter follows the general setting). Unusable and
     repeated lines are dropped; with none left, ⌘Tab.
-  - `arrows` (true), `vim` (false), `actionKeys` (true), `mouseHover` (false), `mouseClick` (true): bools.
+  - `preview` (false), `previewFade` (true): bools, see Preview.
+  - `arrows` (true), `vim` (false), `actionKeys` (true), `searchKey` (true), `mouseHover` (false), `mouseClick` (true): bools.
   - `disabledApps` (string, empty): one rule per line, `bundle.id` or `bundle.id | fullscreen`.
 - Styles:
   - Thumbnails: grid of window tiles with images.
@@ -95,7 +113,7 @@ Light macOS window switcher in Rust. Native AppKit through objc2. Goals: small, 
   - Titles: vertical list, one row per window (app icon, title, minimized badge). Width follows the longest
     title within 320-640 pt (scaled by size); longer lists show fixed pages of rows. No window images are captured.
 - Settings window: one non-resizable panel, created on first use and reused, closed with its button or Esc.
-  Tabs "หน้าตา" (appearance, status icons, badges, tile buttons), "หน้าต่าง" (which windows), "ปุ่ม" (shortcuts, keys, mouse, disabled apps) and "การแสดง" (screen, delay, fade); it shows the stored values each time it opens and
+  Tabs "หน้าตา" (appearance, status icons, badges, tile buttons), "หน้าต่าง" (which windows), "ปุ่ม" (shortcuts, keys, mouse, disabled apps) and "การแสดง" (screen, delay, fade, preview); it shows the stored values each time it opens and
   follows the menu. Recording a shortcut ends with Esc, a tab or set change, or the window losing focus. The text lists are saved on every change; "เพิ่มแอป…" appends the bundle IDs of apps chosen
   from /Applications (system apps included). In the text view Tab leaves the field and Esc closes the window. A main menu with an Edit
   menu (never drawn) provides the editing shortcuts.

@@ -3,6 +3,7 @@ mod hotkey;
 mod keys;
 mod listing;
 mod panel;
+mod preview;
 mod settings;
 mod windows;
 
@@ -68,6 +69,13 @@ struct Switcher {
     dismissed: bool,
     /// Watch for clicks outside the panel.
     monitors: Vec<Retained<AnyObject>>,
+    /// The panel is visible.
+    shown: bool,
+    /// Whether to fade the preview in, when there is one.
+    preview: Option<bool>,
+    searching: bool,
+    /// Entries the search has filtered out of `windows`.
+    rest: Vec<Window>,
 }
 
 thread_local! {
@@ -615,6 +623,7 @@ pub(crate) fn dispatch(command: HotkeyCommand) {
             }
         }
         HotkeyCommand::Hide => toggle_hidden(),
+        HotkeyCommand::Search => start_search(),
         HotkeyCommand::Recorded(shortcut) => settings::recorded(shortcut),
         HotkeyCommand::RecordCancel => settings::stop_recording(),
     });
@@ -634,6 +643,11 @@ fn remember(id: u32) {
 fn with_switcher<T>(action: impl FnOnce(&mut Switcher) -> T) -> Option<T> {
     let mut switcher = SWITCHER.take()?;
     let result = action(&mut switcher);
+    // Here, so that every change of the selection is followed.
+    if let Some(fade) = switcher.preview.filter(|_| switcher.shown) {
+        let selected = switcher.selected.and_then(|at| switcher.windows.get(at));
+        preview::follow(selected.map(|window| &window.info), fade);
+    }
     SWITCHER.set(Some(switcher));
     Some(result)
 }
@@ -641,6 +655,7 @@ fn with_switcher<T>(action: impl FnOnce(&mut Switcher) -> T) -> Option<T> {
 fn close() -> Option<Switcher> {
     let switcher = SWITCHER.take();
     capture::cancel();
+    preview::follow(None, false);
     // Not without a switcher: that would cut a fade short.
     if switcher.is_some() {
         panel::close(Options::load().fade_out);
@@ -840,7 +855,8 @@ fn acted(session: u32, id: u32, done: windows::Done) {
         windows::Done::Spaces => {
             if Options::load().wants_spaces() {
                 with_switcher(|switcher| {
-                    windows::refresh_spaces(switcher.windows.iter_mut().map(|w| &mut w.info));
+                    let all = switcher.windows.iter_mut().chain(&mut switcher.rest);
+                    windows::refresh_spaces(all.map(|w| &mut w.info));
                 });
             }
             change(
@@ -853,7 +869,7 @@ fn acted(session: u32, id: u32, done: windows::Done) {
 
 fn change(which: impl Fn(&windows::Info) -> bool, edit: impl Fn(&mut windows::Info)) {
     with_switcher(|switcher| {
-        for window in &mut switcher.windows {
+        for window in switcher.windows.iter_mut().chain(&mut switcher.rest) {
             if which(&window.info) {
                 edit(&mut window.info);
             }
@@ -866,7 +882,9 @@ fn change(which: impl Fn(&windows::Info) -> bool, edit: impl Fn(&mut windows::In
 fn remove(gone: impl Fn(&windows::Info) -> bool) {
     let empty = with_switcher(|switcher| {
         let keep: Vec<bool> = switcher.windows.iter().map(|w| !gone(&w.info)).collect();
-        if keep.iter().all(|&keep| keep) {
+        switcher.rest.retain(|w| !gone(&w.info));
+        // With no match, what was removed may have been the last of `rest`.
+        if !switcher.windows.is_empty() && keep.iter().all(|&keep| keep) {
             return false;
         }
         if switcher.selected.is_some_and(|at| !keep[at]) {
@@ -875,10 +893,11 @@ fn remove(gone: impl Fn(&windows::Info) -> bool) {
         switcher.selected = listing::selection_after_removal(&keep, switcher.selected);
         let mut keep = keep.into_iter();
         switcher.windows.retain(|_| keep.next() == Some(true));
-        if !switcher.windows.is_empty() {
+        let empty = switcher.windows.is_empty() && switcher.rest.is_empty();
+        if !empty {
             panel::update_list(&switcher.windows, switcher.selected, Options::load());
         }
-        switcher.windows.is_empty()
+        empty
     });
     if empty == Some(true) {
         close();
@@ -931,6 +950,76 @@ fn toggle_hidden() {
     with_switcher(|switcher| switcher.dismissed = !hidden);
 }
 
+fn start_search() {
+    let Some((session, shown)) = with_switcher(|switcher| (switcher.session, switcher.shown))
+    else {
+        return;
+    };
+    // Without waiting for the delay.
+    if !shown {
+        reveal(session, Instant::now(), Options::load().app_badges);
+    }
+    // Until the panel is key, keys stay swallowed rather than reach the front app.
+    with_switcher(|switcher| {
+        if !std::mem::replace(&mut switcher.searching, true) {
+            panel::start_search(session);
+        }
+    });
+}
+
+/// Filters by what is typed and selects the first match.
+pub(crate) fn search_changed(query: &str) {
+    with_switcher(|switcher| {
+        let mut all = std::mem::take(&mut switcher.windows);
+        all.append(&mut switcher.rest);
+        all.sort_by_key(|window| window.place);
+        (switcher.windows, switcher.rest) = all
+            .into_iter()
+            .partition(|window| listing::matches(query, &window.app_name, &window.title));
+        switcher.selected = (!switcher.windows.is_empty()).then_some(0);
+        switcher.dismissed = false;
+        panel::update_list(&switcher.windows, switcher.selected, Options::load());
+    });
+}
+
+/// The search field's keys that are not text. Deferred, so the field is not torn down inside
+/// its own key handling.
+pub(crate) fn search_command(command: Sel) -> bool {
+    let action: fn() = if command == sel!(insertNewline:) {
+        || {
+            // With no match, Return does nothing.
+            if selected_entry().is_some() {
+                dispatch(HotkeyCommand::Commit);
+            }
+        }
+    } else if command == sel!(cancelOperation:) {
+        || dispatch(HotkeyCommand::Cancel)
+    } else if command == sel!(moveUp:) {
+        || dispatch(HotkeyCommand::Up)
+    } else if command == sel!(moveDown:) {
+        || dispatch(HotkeyCommand::Down)
+    } else if command == sel!(insertTab:) {
+        || dispatch(HotkeyCommand::Next)
+    } else if command == sel!(insertBacktab:) {
+        || dispatch(HotkeyCommand::Prev)
+    } else {
+        return false;
+    };
+    DispatchQueue::main().exec_async(action);
+    true
+}
+
+/// The search panel of `session` lost the keyboard to another window.
+pub(crate) fn search_lost(session: u32) {
+    DispatchQueue::main().exec_async(move || {
+        autoreleasepool(|_| {
+            if with_switcher(|switcher| switcher.session) == Some(session) {
+                close();
+            }
+        });
+    });
+}
+
 fn open(set: usize, forward: bool, session: u32) {
     let started = Instant::now();
     close();
@@ -978,6 +1067,9 @@ fn open(set: usize, forward: bool, session: u32) {
         .into_iter()
         .filter_map(|i| entries[i].take())
         .collect();
+    for (place, window) in list.iter_mut().enumerate() {
+        window.info.place = place;
+    }
     if options.status_icons && options.hidden_icon {
         for window in &mut list {
             window.info.hidden_mark = windows::is_hidden(window.pid);
@@ -1000,6 +1092,11 @@ fn open(set: usize, forward: bool, session: u32) {
         pressed: None,
         dismissed: false,
         monitors: Vec::new(),
+        shown: false,
+        preview: (options.preview && CGPreflightScreenCaptureAccess())
+            .then_some(options.preview_fade),
+        searching: false,
+        rest: Vec::new(),
     }));
     let delay = options.delay.duration();
     let later = DispatchTime::try_from(delay)
@@ -1018,10 +1115,12 @@ fn open(set: usize, forward: bool, session: u32) {
 /// Makes the panel of `session` visible, if that session is still open.
 fn reveal(session: u32, started: Instant, badges: bool) {
     let shown = with_switcher(|switcher| {
-        if switcher.session != session {
+        // Search may have shown it before the delay ran out.
+        if switcher.session != session || switcher.shown {
             return false;
         }
         panel::reveal();
+        switcher.shown = true;
         // Movement while nothing was visible is not hovering.
         switcher.opened_at = NSEvent::mouseLocation();
         switcher.monitors = watch_outside_clicks();
@@ -1050,7 +1149,7 @@ fn read_badges(session: u32) {
     };
     let paths = with_switcher(|switcher| {
         let mut paths: Vec<(i32, PathBuf)> = Vec::new();
-        for window in &switcher.windows {
+        for window in switcher.windows.iter().chain(&switcher.rest) {
             let pid = window.pid;
             if paths.iter().any(|&(other, _)| other == pid) {
                 continue;
