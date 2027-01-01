@@ -14,7 +14,7 @@ use objc2_core_foundation::{
     CGSize,
 };
 use objc2_core_graphics::{
-    CGPreflightScreenCaptureAccess, CGRectMakeWithDictionaryRepresentation, CGWindowID,
+    CGImage, CGPreflightScreenCaptureAccess, CGRectMakeWithDictionaryRepresentation, CGWindowID,
     CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowBounds, kCGWindowLayer, kCGWindowName,
     kCGWindowNumber, kCGWindowOwnerPID,
 };
@@ -39,6 +39,13 @@ unsafe extern "C" {
     fn SLSCopySpacesForWindows(cid: i32, mask: i32, window_ids: &CFArray) -> *mut CFArray;
     // `CFArrayRef (int cid)`, as yabai (MIT) declares it; recalled, then confirmed by running it.
     fn SLSCopyManagedDisplaySpaces(cid: i32) -> *mut CFArray;
+    // Needs Screen Recording. Found by running it, like the option value below.
+    fn SLSHWCaptureWindowList(
+        cid: i32,
+        ids: *const CGWindowID,
+        count: i32,
+        options: u32,
+    ) -> *mut CFArray;
     fn _SLPSSetFrontProcessWithOptions(
         psn: *const ProcessSerialNumber,
         window_id: CGWindowID,
@@ -58,6 +65,8 @@ const SPACES_NOT_SHOWING: i32 = 6;
 const ALL_SPACES: i32 = 7;
 const FULL_SCREEN_SPACE: i64 = 4;
 const USER_GENERATED: u32 = 0x200;
+/// One pixel per point, and the whole window even when it is covered.
+const CAPTURE_OPTIONS: u32 = 1 << 11 | 1 << 9;
 
 /// What is known about one list entry, as plain data.
 #[derive(Clone, Default)]
@@ -391,6 +400,16 @@ fn hidden_space(connection: i32, id: u32) -> bool {
         unsafe { SLSCopySpacesForWindows(connection, SPACES_NOT_SHOWING, ids.as_opaque()) };
     // SAFETY: Copy rule; a non-null result is a +1 retained array.
     NonNull::new(spaces).is_some_and(|spaces| !unsafe { CFRetained::from_raw(spaces) }.is_empty())
+}
+
+/// A picture of a window on any Space, for when ScreenCaptureKit cannot give one.
+pub fn picture(id: u32) -> Option<CFRetained<CGImage>> {
+    // SAFETY: the connection is ours and the pointer is valid for one window number.
+    let images = unsafe { SLSHWCaptureWindowList(SLSMainConnectionID(), &id, 1, CAPTURE_OPTIONS) };
+    // SAFETY: Copy rule; a non-null result is a +1 retained array of CGImage.
+    let images: CFRetained<CFArray<CGImage>> =
+        unsafe { CFRetained::cast_unchecked(CFRetained::from_raw(NonNull::new(images)?)) };
+    images.get(0)
 }
 
 /// Brings a window on another Space forward; macOS switches to its Space.
